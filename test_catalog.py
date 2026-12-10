@@ -1,0 +1,279 @@
+import base64
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import app
+import auth
+import shared
+import wb_catalog
+import wb_ops
+
+
+def _tok(seller):
+    header = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
+    payload = {"sid": seller, "acc": 1, "t": False, "s": 81662, "exp": 4_000_000_000}
+    seg = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+    return header + "." + seg + ".sig"
+
+
+class OnlineCatalogTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        for p in (
+            patch.object(shared, "DATA", Path(temp.name)),
+            patch.dict(os.environ, {"WB_WORKBENCH_NO_IMPORT": "1"}),
+            patch.object(shared, "_protect", side_effect=lambda data, decrypt=False: bytes(data)),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        with wb_catalog._wh_cache_lock:
+            wb_catalog._wh_cache.clear()
+        wb_catalog.invalidate_catalog_cache()
+        app.initialize()
+        self.sid = shared.save_store("测试主店", _tok("cat-seller"), checked=True)
+        self.other_sid = shared.save_store("未授权店", _tok("other-seller"), checked=True)
+        self.store = shared.store(self.sid)
+
+    def test_catalog_browse_batch_prices_stocks_trash_and_recover(self):
+        stock_state = {(101, 1001): 12, (101, 1002): 5, (102, 1001): 3, (102, 1002): 0}
+        trashed = set()
+        price_state = {
+            2001: {"nmID": 2001, "vendorCode": "ART-A", "discount": 25, "currencyIsoCode4217": "CNY", "sizes": [{"sizeID": 1001, "price": 200, "discountedPrice": 150}]},
+            2002: {"nmID": 2002, "vendorCode": "ART-B", "discount": 49, "currencyIsoCode4217": "CNY", "sizes": [{"sizeID": 1002, "price": 300, "discountedPrice": 153}]},
+        }
+        cards = [
+            {
+                "nmID": 2001,
+                "vendorCode": "ART-A",
+                "title": "商品A",
+                "photos": [{"c246x328": "https://basket-01.wbbasket.ru/1.webp"}],
+                "sizes": [{"chrtID": 1001, "techSize": "M", "skus": ["111"]}],
+            },
+            {
+                "nmID": 2002,
+                "vendorCode": "ART-B",
+                "title": "商品B",
+                "photos": [],
+                "sizes": [{"chrtID": 1002, "techSize": "L", "skus": ["222"]}],
+            },
+        ]
+        uploads = []
+
+        def fake_wb(store, area, path, method="GET", body=None):
+            if area == "content" and path == "/content/v2/get/cards/list":
+                q = str((((body or {}).get("settings") or {}).get("filter") or {}).get("textSearch") or "")
+                live = [c for c in cards if c["nmID"] not in trashed and (not q or q in str(c["nmID"]) or q in c["vendorCode"])]
+                return {"cards": live, "cursor": {}}
+            if area == "content" and path == "/content/v2/get/cards/trash":
+                tr = [c for c in cards if c["nmID"] in trashed]
+                return {"cards": tr, "cursor": {}}
+            if area == "content" and path == "/content/v2/cards/delete/trash" and method == "POST":
+                trashed.update(body["nmIDs"])
+                return {"error": False}
+            if area == "content" and path == "/content/v2/cards/recover" and method == "POST":
+                for nm in body["nmIDs"]:
+                    trashed.discard(nm)
+                return {"error": False}
+            if area == "prices" and path == "/api/v2/list/goods/filter" and method == "POST":
+                return {"data": {"listGoods": [price_state[n] for n in body["nmList"] if n in price_state]}}
+            if area == "prices" and path == "/api/v2/upload/task" and method == "POST":
+                uploads.append(body["data"])
+                return {"data": {"id": 88001}}
+            if area == "prices" and path.startswith("/api/v2/history/tasks"):
+                return {"data": {"uploadID": 88001, "status": 3}}
+            if area == "marketplace" and path == "/api/v3/warehouses":
+                return [
+                    {"id": 101, "name": "合肥DPX", "isDeleting": False},
+                    {"id": 102, "name": "香港仓", "isDeleting": False},
+                    {"id": 103, "name": "停用仓", "isDeleting": True},
+                ]
+            if area == "marketplace" and path.startswith("/api/v3/stocks/"):
+                wid = int(path.rsplit("/", 1)[-1])
+                if method == "POST":
+                    return {
+                        "stocks": [
+                            {"chrtId": cid, "amount": stock_state.get((wid, cid), 0)}
+                            for cid in body["chrtIds"]
+                        ]
+                    }
+                if method == "PUT":
+                    for row in body["stocks"]:
+                        stock_state[(wid, int(row["chrtId"]))] = int(row["amount"])
+                    return {}
+            raise AssertionError((area, path, method, body))
+
+        with patch.object(wb_ops, "wb", side_effect=fake_wb), patch.object(wb_catalog, "sleep", lambda *_: None):
+            page = wb_catalog.catalog_page(self.store)
+            self.assertEqual(2, len(page["items"]))
+            self.assertEqual([101, 102], [w["id"] for w in page["warehouses"]])  # deleted warehouse 103 filtered
+            it1 = page["items"][0]
+            self.assertEqual(200, it1["price"])
+            self.assertEqual(25, it1["discount"])
+            self.assertEqual(15, it1["totalStock"])  # 12 + 3
+
+            # Batch update prices: 2002 already discount=49, price=300 -> skipped! 2001 changed!
+            pr_res = wb_catalog.batch_update_prices(
+                self.store,
+                [{"nmId": 2001, "price": 240, "discount": 49}, {"nmId": 2002, "price": 300, "discount": 49}],
+            )
+            self.assertEqual(1, pr_res["submitted"])
+            self.assertEqual(1, pr_res["skipped"])
+            self.assertEqual([[{"nmID": 2001, "price": 240, "discount": 49}]], uploads)
+
+            # Batch update stocks in warehouse 101
+            st_res = wb_catalog.batch_update_stocks(
+                self.store,
+                101,
+                [{"chrtId": 1001, "amount": 50}, {"chrtId": 1002, "amount": 5}],  # 1002 unchanged
+            )
+            self.assertEqual(1, st_res["updatedCount"])
+            self.assertEqual(1, st_res["skippedCount"])
+            self.assertEqual(50, stock_state[(101, 1001)])
+            with self.assertRaises(ValueError):
+                wb_catalog.batch_update_stocks(self.store, 103, [{"chrtId": 1001, "amount": 1}])
+
+            # Batch trash with zero_stocks=True zeroes 1001 across BOTH 101 & 102 and moves to trash
+            tr_res = wb_catalog.batch_trash(self.store, [2001], zero_stocks=True)
+            self.assertEqual(1, tr_res["confirmed"])
+            self.assertEqual(0, stock_state[(101, 1001)])
+            self.assertEqual(0, stock_state[(102, 1001)])
+            self.assertIn(2001, trashed)
+
+            # Recover restores 2001
+            rec_res = wb_catalog.batch_recover(self.store, [2001])
+            self.assertEqual(1, rec_res["recovered"])
+            self.assertNotIn(2001, trashed)
+
+    def test_products_permission_and_store_isolation(self):
+        staff_no_prod = auth.save_user(
+            {
+                "username": "u_noprod",
+                "password": "password-123",
+                "permissions": ["overview", "listings"],
+                "storeScope": "selected",
+                "allowedStores": [self.sid],
+            }
+        )
+        staff_with_prod = auth.save_user(
+            {
+                "username": "u_prod",
+                "password": "password-123",
+                "permissions": ["products"],
+                "storeScope": "selected",
+                "allowedStores": [self.sid],
+            }
+        )
+        with self.assertRaises(PermissionError):
+            app.get_api("catalog", {"store": self.sid}, user=staff_no_prod)
+        with self.assertRaises(PermissionError):
+            app.post_api("catalog/prices", {"store": self.sid, "items": [{"nmId": 1, "price": 10}]}, user=staff_no_prod)
+        with self.assertRaises(PermissionError):
+            app.get_api("catalog", {"store": self.other_sid}, user=staff_with_prod)
+
+    def test_store_wide_price_preview_and_batch_update(self):
+        goods = [
+            {"nmID": 3001, "vendorCode": "AI-A", "discount": 25, "sizes": [{"price": 200}]},
+            {"nmID": 3002, "vendorCode": "AI-B", "discount": 49, "sizes": [{"price": 400}]},
+            {"nmID": 3003, "vendorCode": "OTHER-C", "discount": 10, "sizes": [{"price": 100}]},
+        ]
+        sent = []
+
+        def fake_wb(store, area, path, method="GET", body=None):
+            if area == "prices" and path.startswith("/api/v2/list/goods/filter") and method == "GET":
+                return {"data": {"listGoods": goods}}
+            if area == "prices" and path == "/api/v2/upload/task" and method == "POST":
+                sent.append(body["data"])
+                return {"data": {"id": 99001}}
+            if area == "prices" and path.startswith("/api/v2/history/tasks"):
+                return {"data": {"uploadID": 99001, "status": 3}}
+            raise AssertionError((area, path, method, body))
+
+        with patch.object(wb_ops, "wb", side_effect=fake_wb), patch.object(wb_catalog, "sleep", lambda *_: None):
+            prev = wb_catalog.batch_update_store_prices(
+                self.store, price_mode="pct", price_val="10", disc_mode="fixed", disc_val="49", search="AI-", preview_only=True
+            )
+            self.assertEqual(3, prev["scanned"])
+            self.assertEqual(2, prev["matched"])
+            self.assertEqual(2, prev["changedCount"])
+            self.assertEqual(0, prev["skipped"])
+            self.assertEqual(220, prev["preview"][0]["newPrice"])
+            self.assertEqual(49, prev["preview"][0]["newDiscount"])
+            # OTHER-C unchanged since filtered out; 3002 has price 400 -> 440 even though discount stays 49
+            self.assertEqual(440, prev["preview"][1]["newPrice"])
+            self.assertIsNone(prev["preview"][1]["newDiscount"])
+
+            res = wb_catalog.batch_update_store_prices(
+                self.store, price_mode="pct", price_val="10", disc_mode="fixed", disc_val="49", search="AI-", preview_only=False
+            )
+            self.assertEqual(2, res["submitted"])
+            self.assertEqual(
+                [[{"price": 220, "discount": 49, "nmID": 3001}, {"price": 440, "nmID": 3002}]],
+                sent,
+            )
+
+    def test_fuzzy_prefix_and_title_search_pagination(self):
+        goods = [
+            {"nmID": 4001, "vendorCode": "AI-12.7-1001", "discount": 10, "sizes": [{"price": 100, "discountedPrice": 90}]},
+            {"nmID": 4002, "vendorCode": "AI-12.7-1002", "discount": 15, "sizes": [{"price": 200, "discountedPrice": 170}]},
+            {"nmID": 4003, "vendorCode": "AI-12.7-1003", "discount": 20, "sizes": [{"price": 300, "discountedPrice": 240}]},
+            {"nmID": 4004, "vendorCode": "AI-12.8-9999", "discount": 5, "sizes": [{"price": 400, "discountedPrice": 380}]},
+        ]
+        active_cards = [
+            {"nmID": 4001, "vendorCode": "AI-12.7-1001", "title": "Шпилька AI-12.7-1001", "sizes": [{"skus": ["SKU4001"]}]},
+            {"nmID": 4002, "vendorCode": "AI-12.7-1002", "title": "Шпилька AI-12.7-1002", "sizes": [{"skus": ["SKU4002"]}]},
+            {"nmID": 4003, "vendorCode": "AI-12.7-1003", "title": "Шпилька AI-12.7-1003", "sizes": [{"skus": ["SKU4003"]}]},
+            {"nmID": 4004, "vendorCode": "AI-12.8-9999", "title": "Усиленный кронштейн AI-12.8", "sizes": [{"skus": ["SKU4004"]}]},
+        ]
+        trash_cards = [
+            {"nmID": 4099, "vendorCode": "AI-12.7-TRASH", "title": "Удалённый товар 12.7", "sizes": [{"skus": ["SKU4099"]}]},
+            {"nmID": 4098, "vendorCode": "OTHER-TRASH", "title": "Другой товар", "sizes": [{"skus": ["SKU4098"]}]},
+        ]
+
+        def fake_wb(store, area, path, method="GET", body=None):
+            if area == "marketplace" and path == "/api/v3/warehouses":
+                return []
+            if area == "prices" and path.startswith("/api/v2/list/goods/filter"):
+                return {"data": {"listGoods": goods}}
+            if area == "content" and path == "/content/v2/get/cards/list":
+                flt = ((body or {}).get("settings") or {}).get("filter") or {}
+                if flt.get("textSearch"):
+                    return {"cards": [], "cursor": {"total": 0}}
+                return {"cards": active_cards, "cursor": {"total": len(active_cards)}}
+            if area == "content" and path == "/content/v2/get/cards/trash":
+                return {"cards": trash_cards, "cursor": {"total": len(trash_cards)}}
+            if area == "content" and path == "/content/v2/cards/filter":
+                wanted = set((body or {}).get("nmID") or [])
+                return {"cards": [c for c in active_cards if c["nmID"] in wanted]}
+            raise AssertionError((area, path, method, body))
+
+        with patch.object(wb_ops, "wb", side_effect=fake_wb):
+            page1 = wb_catalog.catalog_page(self.store, search="AI-12.7", limit=2)
+            self.assertEqual(3, page1["totalMatched"])
+            self.assertEqual([4001, 4002], [item["nmId"] for item in page1["items"]])
+            self.assertEqual({"offset": 2}, page1["cursor"])
+
+            page2 = wb_catalog.catalog_page(self.store, search="AI-12.7", limit=2, cursor=page1["cursor"])
+            self.assertEqual(3, page2["totalMatched"])
+            self.assertEqual([4003], [item["nmId"] for item in page2["items"]])
+            self.assertIsNone(page2["cursor"])
+
+            # Multi-token match and case-insensitive substring fallback on product title
+            tok = wb_catalog.catalog_page(self.store, search="ai-12.7 1002", limit=10)
+            self.assertEqual([4002], [item["nmId"] for item in tok["items"]])
+
+            title_res = wb_catalog.catalog_page(self.store, search="кронштейн", limit=10)
+            self.assertEqual(1, title_res["totalMatched"])
+            self.assertEqual([4004], [item["nmId"] for item in title_res["items"]])
+
+            trash_res = wb_catalog.catalog_page(self.store, search="12.7", trash=True, limit=10)
+            self.assertEqual(1, trash_res["totalMatched"])
+            self.assertEqual([4099], [item["nmId"] for item in trash_res["items"]])
+
+
+if __name__ == "__main__":
+    unittest.main()

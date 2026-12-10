@@ -1,0 +1,22 @@
+[Unit]
+Description=WB Desk Multi-Store Workbench
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/wb-desk
+Environment=PYTHONUNBUFFERED=1
+Environment=WB_WORKBENCH_NO_IMPORT=1
+Environment=WB_TRUST_PROXY=1
+# 可选：填写允许的域名或公网IP（逗号分隔），例如 WB_ALLOWED_HOSTS=203.0.113.10,wb.example.com
+# Environment=WB_ALLOWED_HOSTS=wb.example.com,203.0.113.10
+# 可选：建议生产环境通过独立环境变量文件固定凭据加密主密钥
+# Environment=WB_MASTER_KEY=change-me-to-a-long-random-secret
+ExecStart=/usr/bin/python3 -B /opt/wb-desk/app.py --host 127.0.0.1 --port 18765 --trust-proxy
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

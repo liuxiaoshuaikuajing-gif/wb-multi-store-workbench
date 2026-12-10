@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#171728" />
+    <title>WB Desk · 多店铺工作台</title>
+    <link rel="icon" href="/favicon.svg" />
+    <link rel="stylesheet" href="/styles.css" />
+    <script defer src="/icons.js"></script>
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <script defer src="/purchasing.js"></script>
+    <script defer src="/listings.js"></script>
+    <script defer src="/products.js"></script>
+    <script defer src="/promotions.js"></script>
+    <script defer src="/service.js"></script>
+    <div id="authGate" class="auth-shell" hidden></div>
+    <div class="shell">
+      <aside id="sidebar">
+        <a class="brand" href="#overview" aria-label="WB Desk 运营总览"
+          ><span class="monogram">wb</span><span>WB Desk<small>多店铺运营工作台</small></span></a
+        >
+        <nav id="nav" aria-label="主导航"></nav>
+        <div class="side-foot">
+          <i class="live-dot"></i>
+          <div>多店铺运营空间<small>WB 中国跨境</small></div>
+        </div>
+      </aside>
+      <section class="frame">
+        <header class="topbar">
+          <div class="bread">
+            <button id="menu" aria-label="展开导航">☰</button
+            ><span class="workspace-ico" data-icon="panels"></span><span>工作空间</span><b>/</b
+            ><strong id="crumb">运营总览</strong>
+          </div>
+          <div class="top-right">
+            <label class="store-filter"
+              ><span data-icon="store"></span
+              ><select id="shop" aria-label="选择店铺">
+                <option value="">全部授权店铺</option>
+              </select></label
+            ><span id="userChip"></span><button
+              class="icon-button"
+              id="activity"
+              title="操作日志"
+              aria-label="查看操作日志"
+              data-icon="history"
+            ></button>
+          </div>
+        </header>
+        <main id="main" tabindex="-1"><div class="loading">正在读取工作台…</div></main>
+      </section>
+    </div>
+    <dialog id="modal"><div id="modalbody"></div></dialog>
+    <div id="notices" aria-live="polite"></div>
+  </body>
+</html>

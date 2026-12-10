@@ -1,0 +1,12 @@
+# WB Multi-Store Workbench 核心运行仅依赖 Python 3.8+ 标准库（零必填第三方依赖）。
+# 以下均为可选增强依赖，按实际使用场景安装即可：
+
+# 可选：将 Wildberries WebP 商品主图转码为 PNG 以便嵌入飞书电子表格（也可用 opencv-python-headless 或系统 ffmpeg 替代）
+pillow>=10.0.0
+
+# 可选：在 Linux / macOS 上生成中俄双语数字仲裁 PDF 时对 TrueType 字体做子集精简（大幅减小 PDF 体积）
+fonttools>=4.40.0
+
+# 如更偏好使用 OpenCV 解码 WebP，可改用以下依赖（与 pillow 二选一即可）：
+# opencv-python-headless>=4.8.0
+# numpy>=1.24.0

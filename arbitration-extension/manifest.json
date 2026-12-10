@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "WB Desk · 数字仲裁侵权助手",
+  "version": "1.0.0",
+  "description": "在独立浏览器切换 WB 卖家后台店铺时，一键识别权利持有人数字仲裁页面上的案件编号与涉诉商品，同步至工作台生成双语回复 PDF 或执行清零下架。",
+  "permissions": [
+    "storage",
+    "activeTab",
+    "downloads"
+  ],
+  "host_permissions": [
+    "https://seller.wildberries.cn/*",
+    "https://seller.wildberries.ru/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "https://*/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://seller.wildberries.cn/*",
+        "https://seller.wildberries.ru/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "WB 数字仲裁侵权助手",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
