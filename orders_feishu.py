@@ -6,12 +6,15 @@ import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import threading
 import time
 import urllib.error
 import urllib.request
 from urllib.parse import quote, urlsplit, urlunsplit
+from datetime import date, timedelta
 
 import orders_sync as orders
 import shared
@@ -61,6 +64,8 @@ class FeishuError(ValueError):
 _DIRECT_LOCK = threading.Lock()
 _DIRECT_HOSTS = {}
 _DIRECT_TTL = 900
+_ROW_WRITES = ("/insert_dimension_range", "/move_dimension", "/values_batch_update",
+               "/values_image", "/styles_batch_update")
 
 
 def _clone_request(req):
@@ -106,6 +111,9 @@ def _get_bytes(req, limit, timeout=18):
             raise
         except (urllib.error.URLError, OSError) as exc:
             last_err = exc
+            if req.full_url.endswith(_ROW_WRITES):
+                # A row can change owners between attempts. Re-read the sheet before another write.
+                raise
             if not direct and not urllib.request.getproxies():
                 raise
     raise last_err
@@ -139,26 +147,49 @@ class SheetClient:
             try:
                 result = json.loads(_get_bytes(req, 24 * 1024 * 1024))
             except urllib.error.HTTPError as exc:
-                if exc.code == 429 and not attempt:
+                if exc.code == 429 and not attempt and not path.endswith(_ROW_WRITES):
                     delay = exc.headers.get("Retry-After", "1")
                     if delay.isdigit() and 0 < int(delay) <= 12:
                         time.sleep(int(delay))
                         continue
                 try:
-                    code = json.loads(exc.read(8192)).get("code", "")
+                    payload = json.loads(exc.read(8192))
                 except (ValueError, AttributeError):
-                    code = ""
-                raise FeishuError(
-                    "飞书 HTTP {}，错误码 {}{}".format(
-                        exc.code,
-                        code,
-                        "，请检查应用身份电子表格权限及文档编辑授权" if exc.code in (400, 403) else "",
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                code = payload.get("code", "")
+                err_obj = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+                violations = [
+                    str(v["subject"])
+                    for v in (err_obj.get("permission_violations") or [])
+                    if isinstance(v, dict) and v.get("subject") and re.fullmatch(r"[A-Za-z0-9:_-]{2,60}", str(v["subject"]))
+                ]
+                if violations:
+                    hint = "：应用缺少权限 [{}]，请在飞书开放平台开通并发布版本（/wiki/ 链接需开通 wiki:wiki:readonly 或改用 /sheets/ 链接），并在表格右上角添加文档应用为可编辑".format(
+                        " / ".join(violations[:4])
                     )
-                ) from None
-            except (urllib.error.URLError, OSError, ValueError):
-                raise FeishuError("飞书连接或响应异常，下次同步将重新核对表格") from None
-            if result.get("code") != 0:
-                raise FeishuError("飞书业务错误 {}，请检查表格授权及配置".format(result.get("code")))
+                elif exc.code in (400, 403):
+                    hint = "，请检查应用身份电子表格权限及文档编辑授权"
+                else:
+                    hint = ""
+                failure = FeishuError("飞书 HTTP {}，错误码 {}{}".format(exc.code, code, hint))
+                failure.http_status = exc.code
+                raise failure from None
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                failure = FeishuError("飞书连接或响应异常，下次同步将重新核对表格")
+                cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+                failure.not_dispatched = isinstance(cause, (ConnectionRefusedError, socket.gaierror, ssl.SSLCertVerificationError))
+                failure.definitely_unsent = failure.not_dispatched
+                raise failure from None
+            if not isinstance(result, dict) or type(result.get("code")) is not int:
+                raise FeishuError("飞书响应缺少可核验的业务状态，下次同步将重新核对表格。")
+            if result["code"] != 0:
+                if path == "/open-apis/auth/v3/tenant_access_token/internal" and result.get("code") == 10014:
+                    raise FeishuError("飞书鉴权失败（10014），请在当前工作台更新与 App ID 配对的 App Secret。")
+                failure = FeishuError("飞书业务错误 {}，请检查表格授权及配置".format(result.get("code")))
+                failure.business = True
+                raise failure
             return result
         raise FeishuError("飞书请求受限")
 
@@ -426,6 +457,7 @@ class BusinessSheet:
         self.grid = self.tab.get("grid_properties") or {}
         self.rows = max(1, int(self.grid.get("row_count") or 200))
         self.cols = max(1, int(self.grid.get("column_count") or 20))
+        self.damaged_order_header = ""
         self.mapping = self._headers()
         if not existing_only:
             shared.set_setting(self.cfg["resolved_book_key"], self.source, agent_id=self.agent_id)
@@ -486,12 +518,12 @@ class BusinessSheet:
                 raise FeishuError("已请求创建独立订单页，暂未可见，请稍后重试")
         return tab
 
-    def read(self, span):
+    def read(self, span, *, formulas=False):
         data = self.api.request(
             self.base
             + "/values/"
             + quote(self.id + "!" + span, safe="!:")
-            + "?valueRenderOption=UnformattedValue"
+            + ("?valueRenderOption=Formula" if formulas else "?valueRenderOption=UnformattedValue")
         )
         values = data["data"]["valueRange"].get("values", [])
         return values or []
@@ -517,6 +549,14 @@ class BusinessSheet:
                     raise FeishuError("目标工作表已有内容且无采购表头，请使用独立空白页")
             labels = [title for _, title in FIELDS]
             self.put([("A1:" + col(len(labels) - 1) + "1", labels)])
+        elif (self.group == "old" and first and first[0] and type(first[0][0]) is int
+              and first[0][0] > 0 and labels[1:len(FIELDS)] == [t for _, t in FIELDS[1:]]
+              and FIELDS[0][1] not in labels and all(labels.count(t) == 1 for _, t in FIELDS[1:])):
+            # Some established books have a number in A1. Never change the cell.
+            # Cross-check real rows before treating column A as the order number.
+            self._verify_order_column()
+            self.damaged_order_header = labels[0]
+            labels[0] = FIELDS[0][1]
         for _, title in FIELDS:
             if labels.count(title) != 1:
                 raise FeishuError("目标表须为独立空白页或包含唯一采购列「{}」".format(title))
@@ -525,6 +565,39 @@ class BusinessSheet:
             mapping["store_id"] = labels.index("店铺标识")
         return mapping
 
+    def _verify_order_column(self):
+        if self.rows < 3:
+            raise FeishuError("老店铺表 A1 缺少订单编号表头，可交叉核验的数据行不足。")
+        fields = {key: i for i, (key, _) in enumerate(FIELDS)}
+        examples = []
+        for row in self.read("A2:N{}".format(min(151, self.rows))):
+            def value(key):
+                i = fields[key]
+                return str(_cell(row[i]) or "").strip() if i < len(row) else ""
+            oid = value("order_id")
+            if oid.isascii() and oid.isdigit():
+                examples.append((oid, value("store_name"), value("article"), value("nm_id")))
+        oids = sorted({row[0] for row in examples})
+        proven = set()
+        if oids:
+            with orders.database() as conn:
+                known = {}
+                for r in conn.execute("""SELECT o.order_id,o.store_name,o.article,o.nm_id FROM wb_orders o
+                    JOIN stores s ON s.id=o.store_id WHERE s.sandbox=0 AND s.removed_at IS NULL
+                    AND s.owner_agent_id IS ? AND s.store_group='old' AND o.order_id IN ("""
+                    + ",".join("?" for _ in oids) + ")", [self.agent_id, *oids]):
+                    known.setdefault(r["order_id"], set()).add(tuple(r))
+            for row in examples:
+                if row[0] not in known:
+                    continue
+                if not any(all(not observed or observed == saved for observed,saved in zip(row, record))
+                           for record in known[row[0]]):
+                    raise FeishuError("老店铺表 A1 缺少表头，现有行与订单的店铺、货号或 WB 商品编号不一致。")
+                if all(row):
+                    proven.add(row)
+        if len(proven) < 2:
+            raise FeishuError("老店铺表 A1 缺少表头，未找到两条可核对店铺、货号和 WB 商品编号的订单。")
+
     def row_key(self, sid, store_name, order_id):
         if "store_id" in self.mapping:
             return (str(sid or "").strip(), str(order_id or "").strip())
@@ -532,6 +605,7 @@ class BusinessSheet:
 
     def table(self):
         records, occupied, dup = {}, 1, set()
+        self.incomplete_order_ids = set()
         end = col(min(self.cols, 200) - 1)
         use_sid = "store_id" in self.mapping
         for start in range(2, self.rows + 1, 350):
@@ -545,6 +619,8 @@ class BusinessSheet:
                 oid_val = str(_cell(fields["order_id"]) or "").strip()
                 k = (store_val, oid_val)
                 if not store_val or not oid_val:
+                    if oid_val:
+                        self.incomplete_order_ids.add(oid_val)
                     continue
                 if k in records:
                     dup.add(k)
@@ -560,6 +636,67 @@ class BusinessSheet:
                 {"dimension": {"sheetId": self.id, "majorDimension": "ROWS", "length": last - self.rows}},
             )
             self.rows = last
+
+    def confirm_order_rows(self, expected):
+        store_col = self.mapping["store_id" if "store_id" in self.mapping else "store_name"]
+        order_col = self.mapping["order_id"]
+        left, right = sorted((store_col,order_col))
+        first, last = min(expected), max(expected)
+        cells = self.read("{}{}:{}{}".format(col(left), first, col(right), last))
+        for row_no, key in expected.items():
+            values = cells[row_no-first] if row_no-first < len(cells) else []
+            actual = tuple(str(_cell(values[i-left]) or "").strip() if i-left < len(values) else ""
+                           for i in (store_col, order_col))
+            if actual != key:
+                raise FeishuError("飞书第 {} 行的店铺及订单号写后回读不符，将重新按原订单核对。".format(row_no))
+
+    def check_append_space(self, first, last):
+        for start in range(first, last+1, 100):
+            for left in range(0, self.cols, 100):
+                span = "{}{}:{}{}".format(col(left), start, col(min(self.cols,left+100)-1), min(last,start+99))
+                area = self.read(span, formulas=True)
+                if any(any(cell is not None and cell != "" for cell in row) for row in area):
+                    raise FeishuError("飞书待新增行已有内容，已保留原行，请重新按订单核对。")
+
+    def check_empty_rows(self, numbers):
+        rows = sorted(numbers)
+        first = prev = rows[0]
+        for row in rows[1:]:
+            if row != prev+1:
+                self.check_append_space(first, prev)
+                first = row
+            prev = row
+        self.check_append_space(first,prev)
+
+    def image_slot(self, row, key):
+        store = self.mapping["store_id" if "store_id" in self.mapping else "store_name"]
+        order_id, image = self.mapping["order_id"], self.mapping["image"]
+        data = self.read("A{}:{}{}".format(row, col(max(store,order_id,image)), row), formulas=True)
+        cells = data[0] if data else []
+        identity = tuple(str(_cell(cells[i]) or "").strip() if i < len(cells) else "" for i in (store,order_id))
+        if identity != key:
+            raise FeishuError("主图写入前订单所在行已变化，已保留原单元格。")
+        return image >= len(cells) or cells[image] in (None,"",[])
+
+    def fillable_prices(self, pending):
+        """Read keys and prices together, preserving formulas that currently display as blank."""
+        result = []
+        numbers = sorted(pending)
+        while numbers:
+            first = numbers[0]
+            stop = next((i for i,n in enumerate(numbers) if n-first>=100), len(numbers))
+            block, numbers = numbers[:stop], numbers[stop:]
+            values = self.read("A{}:{}{}".format(first,col(max(self.mapping.values())),block[-1]), formulas=True)
+            for row in block:
+                key, entry = pending[row]
+                raw = values[row-first] if row-first<len(values) else []
+                cells = {field:raw[c] if c<len(raw) else None for field,c in self.mapping.items()}
+                actual = self.row_key(_cell(cells.get("store_id")), _cell(cells["store_name"]), _cell(cells["order_id"]))
+                if actual != key or not _matches_order(entry,cells,check_article=True):
+                    raise FeishuError("售价补写前，订单所在行或商品信息发生了变化，将重新核对。")
+                if cells["seller_price"] in (None,"",[]):
+                    result.extend(self.write_row(row, {"seller_price":float(entry["seller_price"])}))
+        return result
 
     def ref(self, key, row):
         return col(self.mapping[key]) + str(row)
@@ -734,14 +871,14 @@ def _same(a, b):
 def _active_rows(rows):
     """Discard rows fetched under a disconnected or superseded shop connection."""
     with orders.database() as conn:
-        current = dict(
-            conn.execute("SELECT id,connection_version FROM stores WHERE sandbox=0 AND removed_at IS NULL")
-        )
-    return [r for r in rows if current.get(r["store_id"]) == r["connection_version"]]
+        current = {r[0]:tuple(r[1:]) for r in conn.execute(
+            "SELECT id,connection_version,owner_agent_id,store_group FROM stores WHERE sandbox=0 AND removed_at IS NULL")}
+    return [r for r in rows if current.get(r["store_id"]) ==
+            (r["connection_version"], r["owner_agent_id"], r["store_group"])]
 
 
-def _entry_month(entry, agent_id=None):
-    if not is_monthly_mode(agent_id=agent_id):
+def _entry_month(entry, monthly):
+    if not monthly:
         return None
     ym = str(entry.get("created_at") or "")[:7]
     return ym if re.fullmatch(r"\d{4}-\d{2}", ym) else orders.datetime.now(orders.BJ).strftime("%Y-%m")
@@ -749,20 +886,160 @@ def _entry_month(entry, agent_id=None):
 
 def _effective_cutoff(group, since_created, agent_id=None):
     cutoffs = []
-    if since_created is not None:
-        cutoffs.append(orders._timestamp(since_created).astimezone(orders.BJ).isoformat(timespec="milliseconds"))
-    group_since = book_config(group, agent_id=agent_id)["since"]
-    if group_since:
-        raw = group_since if "T" in group_since else group_since + "T00:00:00+08:00"
+    boundaries = (since_created, shared.setting("purchase_since", "", agent_id=agent_id),
+                  book_config(group, agent_id=agent_id)["since"])
+    for boundary in filter(None, boundaries):
+        raw = str(boundary)
+        if len(raw) == 10:
+            raw += "T00:00:00+08:00"
         cutoffs.append(orders._timestamp(raw).astimezone(orders.BJ).isoformat(timespec="milliseconds"))
     return max(cutoffs) if cutoffs else None
+
+
+def _verified_gap_anchor(sheet, key, cells):
+    store_col = "s.id" if "store_id" in sheet.mapping else "o.store_name"
+    with orders.database() as db:
+        matches = db.execute("""SELECT o.created_at,o.article,o.nm_id FROM wb_orders o
+            JOIN stores s ON s.id=o.store_id WHERE s.sandbox=0 AND s.removed_at IS NULL
+            AND s.owner_agent_id IS ? AND s.store_group=? AND o.order_id=? AND """ + store_col + "=?",
+            (sheet.agent_id,sheet.group,key[1],key[0])).fetchall()
+    observed = tuple(str(_cell(cells.get(k)) or "").strip() for k in ("created_at","article","nm_id"))
+    if len(matches) != 1 or (matches[0][0].replace("T", " ")[:19], *matches[0][1:]) != observed:
+        raise FeishuError("补录位置两端的店铺、订单、下单时间或商品与本地记录不符。")
+
+
+def _repair_gap(sheet, day, pending, remote, duplicates):
+    """Reserve one contiguous chronological gap. Recovery always uses the original two order keys."""
+    scope = json.dumps([sheet.agent_id,sheet.group,sheet.doc,sheet.id,day], separators=(",",":"))
+    with orders.database() as db:
+        db.execute("CREATE TABLE IF NOT EXISTS feishu_repair_gaps(scope TEXT PRIMARY KEY,plan TEXT NOT NULL)")
+        saved = db.execute("SELECT plan FROM feishu_repair_gaps WHERE scope=?", (scope,)).fetchone()
+    requested = {sheet.row_key(e["store_id"],e["store_name"],e["order_id"]):e for e in pending}
+    if len(requested) != len(pending):
+        raise FeishuError("目标订单在采购表中的店铺与单号键不唯一，已暂停定向补写。")
+    absent = [key for key in requested if key not in remote]
+    if saved:
+        before, after, planned = json.loads(saved[0])
+        before, after = tuple(before), tuple(after)
+        planned = list(map(tuple,planned))
+        if set(absent) != {k for k in planned if k not in remote}:
+            raise FeishuError("已保留历史订单插入段，请用原缺单清单核对后续补。")
+    else:
+        if not absent:
+            return {}, {}, None
+        first_time = requested[absent[0]]["created_at"].replace("T"," ")[:19]
+        last_time = requested[absent[-1]]["created_at"].replace("T"," ")[:19]
+        earlier, later = [], []
+        overlaps = False
+        for k, (row,cells) in remote.items():
+            stamp = str(_cell(cells.get("created_at")) or "").strip()
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}",stamp):
+                continue
+            if stamp < first_time:
+                earlier.append((row,k))
+            if stamp > last_time:
+                later.append((row,k))
+            if first_time < stamp <= last_time:
+                overlaps = True
+        if overlaps:
+            raise FeishuError("目标缺单横跨已有订单，请按相邻时间锚点分段核对。")
+        if not later:
+            return {}, {}, None
+        if not earlier or len(absent)>5000:
+            raise FeishuError("缺少明确的历史订单插入位置，或本段超过飞书单次插行限制。")
+        lower, before = max(earlier)
+        upper, after = min(later)
+        if upper != lower + 1 or any(k in duplicates for k in (before,after)):
+            raise FeishuError("历史订单分布在多个位置，或时间锚点间已有内容，请分段核对。")
+        foreign_orders = {k[1] for k in remote} | sheet.incomplete_order_ids | {sheet.damaged_order_header}
+        if any(k[1] in foreign_orders for k in absent) or any(k in duplicates for k in requested):
+            raise FeishuError("历史补录清单中有重复或缺少店铺归属的订单，请先核对。")
+        planned = absent
+
+    if before not in remote or after not in remote or before in duplicates or after in duplicates:
+        raise FeishuError("历史补录时间锚点已移动或重复，已暂停写入。")
+    lower, before_cells = remote[before]
+    upper, after_cells = remote[after]
+    _verified_gap_anchor(sheet,before,before_cells)
+    _verified_gap_anchor(sheet,after,after_cells)
+    sheet.confirm_order_rows({lower:before,upper:after})
+    if not saved:
+        with orders.database() as db:
+            won = db.execute("INSERT OR IGNORE INTO feishu_repair_gaps VALUES(?,?)",
+                             (scope,json.dumps([before,after,planned]))).rowcount
+        if not won:
+            raise FeishuError("本段历史订单具有正在核对的插行任务。")
+        try:
+            start_index = upper-1
+            sheet.api.request(sheet.base + "/insert_dimension_range","POST",{"dimension":{
+                "sheetId":sheet.id,"majorDimension":"ROWS","startIndex":start_index,
+                "endIndex":start_index+len(planned)}})
+        except FeishuError as exc:
+            if getattr(exc,"http_status",0) in (400,401,403,404,429):
+                with orders.database() as db:
+                    db.execute("DELETE FROM feishu_repair_gaps WHERE scope=?", (scope,))
+            raise
+        # Every column of each existing row moves together, including columns added by the buyer.
+        for k,(pos,cells) in list(remote.items()):
+            if pos >= upper:
+                remote[k] = (pos+len(planned),cells)
+        upper += len(planned)
+        sheet.rows += len(planned)
+    if upper-lower-1 != len(planned):
+        raise FeishuError("原插行请求结果尚待核对，当前两端行距不符，未再次插行。")
+    bounds = {lower:before,upper:after}
+    sheet.confirm_order_rows(bounds)
+    slots = {k:lower+i for i,k in enumerate(planned,1)}
+    for key, pos in slots.items():
+        if key in duplicates or (key in remote and remote[key][0] != pos):
+            raise FeishuError("已写入的历史订单与预留行位置不一致。")
+    empty = [pos for key,pos in slots.items() if key not in remote]
+    if empty:
+        sheet.check_empty_rows(empty)
+    return slots,bounds,scope
+
+
+def _visit_books(buckets, result, stage, process, existing_only=False):
+    clients, doc_caches, tab_caches = {}, {}, {}
+    for (aid, group, month), entries in sorted(
+        buckets.items(), key=lambda kv: (kv[0][0] or 0, kv[0][1], kv[0][2] or "")
+    ):
+        source = ("老店铺" if group == "old" else "新店铺") + (" " + month if month else "")
+        scope_ids = sorted({entry["store_id"] for entry in entries})
+        try:
+            if not book_config(group, agent_id=aid)["url"]:
+                raise FeishuError("尚未配置{}的飞书电子表格链接".format(source))
+            if aid not in clients:
+                clients[aid] = SheetClient() if aid is None else SheetClient(agent_id=aid)
+            sheet = BusinessSheet(
+                clients[aid], existing_only=existing_only, group=group, month=month, agent_id=aid,
+                doc_cache=doc_caches.setdefault(aid, {}), tabs_cache=tab_caches.setdefault(aid, {}),
+            )
+            process(sheet, entries, aid, group)
+        except Exception as exc:
+            orders._issue_summary(result, scope_ids[0], stage, source, exc)
+            for sid in scope_ids[1:]:
+                orders._issue(sid, stage, source, exc)
+        else:
+            with orders.database() as conn:
+                conn.executemany("DELETE FROM order_sync_issues WHERE store_id=? AND stage=? AND item=?",
+                                 [(sid, stage, source) for sid in scope_ids])
+
+
+def _settled_table(sheet, snapshot):
+    from feishu_order_sort import settle_before_write
+
+    remote, last, duplicates = snapshot
+    if settle_before_write(sheet, remote, duplicates, agent_id=sheet.agent_id, group=sheet.group):
+        return sheet.table()
+    return remote, last, duplicates
 
 
 def read_costs(result, store_ids=None):
     args = () if store_ids is None else tuple(map(str, store_ids))
     if store_ids is not None and not args:
         return
-    query = """SELECT o.store_id,o.store_name,o.order_id,o.article,o.seller_price,o.warehouse_id,o.sheet_warned,o.created_at,s.connection_version,s.store_group,s.owner_agent_id
+    query = """SELECT o.store_id,o.store_name,o.order_id,o.article,o.nm_id,o.seller_price,o.warehouse_id,o.sheet_warned,o.created_at,s.connection_version,s.store_group,s.owner_agent_id
              FROM wb_orders o JOIN stores s ON s.id=o.store_id
              WHERE s.sandbox=0 AND s.removed_at IS NULL AND o.sheet_managed=1
              ORDER BY o.created_at,o.store_id,o.order_id"""
@@ -777,31 +1054,23 @@ def read_costs(result, store_ids=None):
     wh_names = _warehouse_map(keys)
     link_map = orders.purchase_link_map(sorted({str(k["store_id"]) for k in keys}))
     buckets = {}
+    monthly = {}
     for entry in keys:
         aid = entry.get("owner_agent_id")
         group = "old" if entry.get("store_group") == "old" else "new"
-        month = _entry_month(entry, agent_id=aid)
+        if aid not in monthly:
+            monthly[aid] = is_monthly_mode(agent_id=aid)
+        month = _entry_month(entry, monthly[aid])
         buckets.setdefault((aid, group, month), []).append(entry)
-    clients = {}
-    doc_cache, tabs_cache = {}, {}
-    for (aid, group, month), group_keys in sorted(
-        buckets.items(), key=lambda kv: (kv[0][0] or 0, kv[0][1], kv[0][2] or "")
-    ):
-        cfg = book_config(group, agent_id=aid)
-        if not cfg["url"]:
-            orders._issue_summary(
-                result, "", "成本回读", group, "尚未配置{}的飞书电子表格链接".format(cfg["label"])
-            )
-            continue
-        if aid not in clients:
-            clients[aid] = SheetClient() if aid is None else SheetClient(agent_id=aid)
-        client = clients[aid]
+    def process(sheet, group_keys, aid, group):
         threshold = orders.current_threshold(agent_id=aid)
-        sheet = BusinessSheet(
-            client, existing_only=True, group=group, month=month, doc_cache=doc_cache, tabs_cache=tabs_cache, agent_id=aid
-        )
         sheet.ensure_ratio_cf(threshold)
-        remote, _, duplicates = sheet.table()
+        snapshot = sheet.table()
+        group_keys = _active_rows(group_keys)
+        if not group_keys:
+            return
+        remote, _, duplicates = _settled_table(sheet, snapshot)
+        duplicates = _ambiguous_sheet_orders(sheet,group_keys,remote,duplicates,check_article=True)
         # First learn any buyer-filled purchase_url in chronological order so newer edits win,
         # and so repeat orders in the same sheet immediately benefit in the pass below.
         learned = []
@@ -827,7 +1096,7 @@ def read_costs(result, store_ids=None):
                     sid, oid = entry["store_id"], entry["order_id"]
                     key = sheet.row_key(sid, entry["store_name"], oid)
                     if key in duplicates or key not in remote:
-                        msg = "已导出订单在采购表出现重复行" if key in duplicates else "采购表中找不到已导出订单"
+                        msg = "采购表中已有订单重复或与本店订单信息不符" if key in duplicates else "采购表中找不到已导出订单"
                         orders._issue_summary(result, sid, "成本回读", oid, msg)
                         continue
                     row, cells = remote[key]
@@ -877,8 +1146,77 @@ def read_costs(result, store_ids=None):
                     )
                 result["costs_read"] += len(ack)
 
+    _visit_books(buckets, result, "成本回读", process, existing_only=True)
 
-def export_orders(result, store_id=None, store_ids=None, since_created=None):
+
+def _matches_order(entry, cells, *, check_article):
+    from feishu_order_sort import order_time
+
+    stamp = _cell(cells.get("created_at"))
+    evidence = False
+    if stamp not in (None, ""):
+        physical = order_time(stamp)
+        if physical is None or physical != order_time(entry["created_at"]):
+            return False
+        evidence = True
+    for field in (("nm_id","article") if check_article else ("nm_id",)):
+        value = str(_cell(cells.get(field)) or "").strip()
+        if value:
+            if value != str(entry.get(field) or "").strip():
+                return False
+            evidence = True
+    return evidence
+
+
+def _ambiguous_sheet_orders(sheet, pending, remote, duplicates, *, check_article):
+    """The human-readable shop name is only usable when it identifies exactly one real order."""
+    from collections import defaultdict
+
+    observed = defaultdict(set)
+    for key in remote:
+        observed[key[1]].add(key)
+    blocked = set(duplicates)
+    ids = sorted({e["order_id"] for e in pending})
+    for entry in pending:
+        key = sheet.row_key(entry["store_id"], entry["store_name"], entry["order_id"])
+        if key in remote and not _matches_order(entry,remote[key][1],check_article=check_article):
+            blocked.add(key)
+    with orders.database() as db:
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            known = defaultdict(list)
+            marks = ",".join("?" for _ in chunk)
+            if "store_id" not in sheet.mapping:
+                blocked.update(map(tuple, db.execute("SELECT store_name,order_id FROM wb_orders WHERE order_id IN ("
+                    + marks + ") GROUP BY store_name,order_id HAVING COUNT(*)>1", chunk)))
+            rows = db.execute("""SELECT o.store_id,o.store_name,o.order_id,o.article,o.nm_id,o.created_at
+                 FROM wb_orders o JOIN stores s ON s.id=o.store_id
+                 WHERE s.removed_at IS NULL AND s.sandbox=0 AND s.owner_agent_id IS ? AND s.store_group=?
+                 AND o.order_id IN (""" + marks + ")",
+                 (sheet.agent_id, sheet.group, *chunk))
+            for row in rows:
+                known[sheet.row_key(*row[:3])].append(row)
+            for key, records in known.items():
+                if len(records) != 1 or key[1] in sheet.incomplete_order_ids:
+                    blocked.add(key)
+                    continue
+                for other in observed[key[1]] - {key}:
+                    found = known.get(other)
+                    if len(found or ()) != 1 or other in duplicates:
+                        blocked.add(key)
+                        break
+                    if key in remote:
+                        continue
+                    cells = remote[other][1]
+                    expected = (*found[0][3:5], found[0][5].replace("T", " ")[:19])
+                    if expected != tuple(str(_cell(cells.get(k)) or "").strip() for k in ("article","nm_id","created_at")):
+                        blocked.add(key)
+                        break
+    return blocked
+
+
+def export_orders(result, store_id=None, store_ids=None, since_created=None, *,
+                  business_day=None, missing_only=False, order_keys=None, reconcile=False, agent_id=...):
     filters = ["s.sandbox=0", "s.removed_at IS NULL", "(o.sheet_managed=1 OR o.is_canceled=0)"]
     args = []
     if store_ids is not None:
@@ -889,6 +1227,18 @@ def export_orders(result, store_id=None, store_ids=None, since_created=None):
     elif store_id not in (None, ""):
         filters.append("store_id=?")
         args.append(str(store_id))
+    if missing_only and (not args or not business_day):
+        raise ValueError("定向补写必须指定店铺和北京日期。")
+    if reconcile:
+        filters.append("o.is_canceled=0")
+    if agent_id is not ...:
+        filters.append("s.owner_agent_id IS ?")
+        args.append(agent_id)
+    if business_day is not None:
+        day = date.fromisoformat(business_day)
+        filters.extend(["o.created_at>=?", "o.created_at<?", "o.is_canceled=0"])
+        args.extend([day.isoformat(), (day + timedelta(days=1)).isoformat()])
+    wanted = None if order_keys is None else {(str(sid),str(oid)) for sid,oid in order_keys}
     where = " WHERE " + " AND ".join(filters)
     with orders.database() as conn:
         raw_pending = [
@@ -903,52 +1253,74 @@ def export_orders(result, store_id=None, store_ids=None, since_created=None):
         return
     buckets = {}
     group_cutoffs = {}
+    monthly = {}
     for entry in raw_pending:
+        if wanted is not None and (entry["store_id"],entry["order_id"]) not in wanted:
+            continue
         aid = entry.get("owner_agent_id")
         group = "old" if entry.get("store_group") == "old" else "new"
         if (aid, group) not in group_cutoffs:
             group_cutoffs[(aid, group)] = _effective_cutoff(group, since_created, agent_id=aid)
         cutoff = group_cutoffs[(aid, group)]
-        if cutoff is not None and not entry["sheet_managed"] and entry["created_at"] < cutoff:
+        if cutoff is not None and (reconcile or not entry["sheet_managed"]) and entry["created_at"] < cutoff:
             continue
-        month = _entry_month(entry, agent_id=aid)
+        if aid not in monthly:
+            monthly[aid] = is_monthly_mode(agent_id=aid)
+        month = _entry_month(entry, monthly[aid])
         buckets.setdefault((aid, group, month), []).append(entry)
     if not buckets:
         return
     all_entries = [e for items in buckets.values() for e in items]
     wh_names = _warehouse_map(all_entries)
     link_map = orders.purchase_link_map(sorted({str(e["store_id"]) for e in all_entries}))
-    clients = {}
-    doc_cache, tabs_cache = {}, {}
     image_cache = {}
-    for (aid, group, month), pending in sorted(
-        buckets.items(), key=lambda kv: (kv[0][0] or 0, kv[0][1], kv[0][2] or "")
-    ):
-        cfg = book_config(group, agent_id=aid)
-        if not cfg["url"]:
-            orders._issue_summary(
-                result, "", "飞书同步", group, "尚未配置{}的飞书电子表格链接".format(cfg["label"])
-            )
-            continue
-        if aid not in clients:
-            clients[aid] = SheetClient() if aid is None else SheetClient(agent_id=aid)
-        client = clients[aid]
+
+    def process(sheet, pending, aid, group):
+        from feishu_order_sort import sort_orders
+
         threshold = orders.current_threshold(agent_id=aid)
         cutoff = group_cutoffs[(aid, group)]
-        sheet = BusinessSheet(
-            client, group=group, month=month, doc_cache=doc_cache, tabs_cache=tabs_cache, agent_id=aid
-        )
-        sheet.ensure_ratio_cf(threshold)
-        remote, last, duplicates = sheet.table()
+        if not missing_only:
+            sheet.ensure_ratio_cf(threshold)
+        snapshot = sheet.table()
+        active_pending = _active_rows(pending)
+        if missing_only and len(active_pending) != len(pending):
+            raise FeishuError("定向补录的店铺接入信息已变更，请重新核对。")
+        pending = active_pending
+        if not pending:
+            return
+        remote, last, duplicates = _settled_table(sheet, snapshot)
+        blocked = _ambiguous_sheet_orders(sheet, pending, remote, duplicates, check_article=missing_only or reconcile)
+        slots, anchors, reservation = {}, {}, None
+        if missing_only:
+            with WRITE_LOCK:
+                active_pending = _active_rows(pending)
+                if len(active_pending) != len(pending):
+                    raise FeishuError("定向补录的店铺接入信息已变更，请重新核对。")
+                eligible = [e for e in pending if sheet.row_key(e["store_id"],e["store_name"],e["order_id"]) not in blocked]
+                slots, anchors, reservation = _repair_gap(sheet, business_day, eligible, remote, blocked)
+        else:
+            with orders.database() as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='feishu_repair_gaps'").fetchone():
+                    for (scope,) in db.execute("SELECT scope FROM feishu_repair_gaps"):
+                        if json.loads(scope)[:4] == [aid,group,sheet.doc,sheet.id]:
+                            raise FeishuError("当前工作表仍有定向补录的预留行，须先完成该批再排序。")
+        occupied_ids = {oid for _,oid in remote} if missing_only else set()
+        verified = set()
+        if reconcile:
+            absent = [entry for entry in pending
+                      if (key := sheet.row_key(entry["store_id"],entry["store_name"],entry["order_id"])) not in remote
+                      and key not in blocked and key[1] != sheet.damaged_order_header]
+            verified = orders.verified_missing_orders(absent, result)
         # Learn any buyer-entered purchase links from existing rows first (chronological order).
         learned = []
-        for entry in pending:
+        for entry in ([] if missing_only else pending):
             sid, oid = entry["store_id"], entry["order_id"]
             art = str(entry.get("article") or "").strip()
             if not art:
                 continue
             key = sheet.row_key(sid, entry["store_name"], oid)
-            if key in duplicates or key not in remote:
+            if key in blocked or key not in remote:
                 continue
             _, cells = remote[key]
             sheet_url = str(_cell(cells.get("purchase_url")) or "").strip()
@@ -958,26 +1330,50 @@ def export_orders(result, store_id=None, store_ids=None, since_created=None):
         if learned:
             orders.save_purchase_links(learned, overwrite=True)
         # Finish one bounded batch at a time. On retry, locate real rows again by both keys.
+        images = []
         for start in range(0, len(pending), 75):
             with WRITE_LOCK:
-                spans, ack, images, warn_rows, normal_rows = [], [], [], [], []
+                spans, ack, warn_rows, normal_rows = [], [], [], []
+                added_keys = {}
+                snapshot_updates = {}
+                pending_price_rows = {}
                 for entry in _active_rows(pending[start : start + 75]):
                     sid, oid = entry["store_id"], entry["order_id"]
                     key = sheet.row_key(sid, entry["store_name"], oid)
-                    if key in duplicates:
+                    if key in blocked:
                         orders._issue_summary(
-                            result, sid, "飞书订单", oid, "目标表出现重复的店铺和订单编号，请修正后重试"
+                            result, sid, "飞书订单", oid, "订单的店铺、下单时间或商品信息不符，或采购表出现重复，请核对后重试"
                         )
                         continue
                     existing = remote.get(key)
-                    if not existing and cutoff is not None and entry["created_at"] < cutoff:
+                    if not existing and (oid in sheet.incomplete_order_ids or oid in occupied_ids):
+                        orders._issue_summary(result, sid, "飞书订单", oid, "同一订单编号已出现在其他或空白店铺行，未重复补写")
+                        continue
+                    if not existing and oid == sheet.damaged_order_header:
+                        orders._issue_summary(result, sid, "飞书订单", oid, "订单编号单独出现在 A1 表头中，已跳过补写")
+                        continue
+                    if not existing and (entry["is_canceled"] or (cutoff and entry["created_at"] < cutoff)):
+                        continue
+                    if reconcile and not existing and (sid,oid) not in verified:
                         continue
                     if existing:
                         row, cells = existing
                         cost, invalid = _sheet_cost(cells["cost"])
+                        if missing_only or reconcile:
+                            # Existing procurement values belong to the buyer. A known price can fill a blank.
+                            if reconcile and entry["seller_price"] is not None and cells["seller_price"] in (None,"",[]):
+                                pending_price_rows[row] = (key,entry)
+                            ack.append((cost, invalid, int(bool(entry["sheet_warned"])), sid, oid, True))
+                            if entry["image_url"] and cells.get("image") in (None,"",[]):
+                                images.append((row,entry))
+                            continue
                     else:
-                        last += 1
-                        row, cells = last, {}
+                        if slots:
+                            row = slots[key]
+                        else:
+                            last += 1
+                            row = last
+                        cells = {}
                         cost, invalid = entry["cost"], entry["cost_invalid"]
                     business = {
                         k: entry[k]
@@ -1016,6 +1412,8 @@ def export_orders(result, store_id=None, store_ids=None, since_created=None):
                         for field, value in changed.items():
                             sheet_values[sheet.mapping[field]] = value
                         spans.append(("A{}:{}{}".format(row, col(len(sheet_values) - 1), row), sheet_values))
+                        added_keys[row] = key
+                    snapshot_updates[key] = row, {**cells, **changed}
                     is_warn = int(expected["warning"] == "预警")
                     was_warn = int(bool(entry.get("sheet_warned"))) if existing else 0
                     if is_warn and not was_warn:
@@ -1026,8 +1424,17 @@ def export_orders(result, store_id=None, store_ids=None, since_created=None):
                     if entry["image_url"] and not _has_image(cells.get("image")):
                         images.append((row, entry))
                 sheet.grow(last)
+                if added_keys:
+                    if anchors:
+                        sheet.confirm_order_rows(anchors)
+                    sheet.check_empty_rows(added_keys)
+                if pending_price_rows:
+                    spans.extend(sheet.fillable_prices(pending_price_rows))
                 if spans:
                     sheet.put(spans)
+                if added_keys:
+                    sheet.confirm_order_rows(added_keys)
+                remote.update(snapshot_updates)
                 if warn_rows or normal_rows:
                     sheet.set_row_styles(warn_rows, normal_rows)
                 with orders.database() as conn:
@@ -1043,18 +1450,37 @@ def export_orders(result, store_id=None, store_ids=None, since_created=None):
                 result["inserted"] = result.get("inserted", 0) + len(ack) - existing_rows
                 result["exported"] += len(ack)
                 result["costs_read"] += existing_rows
-            for row, entry in images:
-                sid, oid, url = entry["store_id"], entry["order_id"], entry["image_url"]
-                try:
-                    if url not in image_cache:
-                        if len(image_cache) >= 12:
-                            image_cache.clear()
-                        image_cache[url] = image_bytes(url)
-                    raw, ext = image_cache[url]
-                    with WRITE_LOCK:
-                        if _active_rows([entry]):
-                            sheet.write_image(row, raw, ext)
-                            result["images"] += 1
-                            orders.resolve_issue(sid, "飞书主图", oid)
-                except Exception as exc:
-                    orders._issue_summary(result, sid, "飞书主图", oid, exc)
+        if reservation:
+            with WRITE_LOCK:
+                sheet.confirm_order_rows(anchors)
+                sheet.confirm_order_rows({pos:key for key,pos in slots.items()})
+                with orders.database() as db:
+                    db.execute("DELETE FROM feishu_repair_gaps WHERE scope=?", (reservation,))
+
+        positions = {}
+        if not missing_only and _active_rows(pending):
+            sorted_rows = sort_orders(sheet, remote, blocked, agent_id=aid, group=group)
+            result["moved"] = result.get("moved", 0) + sorted_rows["moved"]
+            result["operations"] = result.get("operations", 0) + sorted_rows.get("operations", 0)
+            result["blocked"] = result.get("blocked", 0) + sorted_rows.get("blocked", 0)
+            result["remaining"] = result.get("remaining", False) or bool(sorted_rows.get("remaining"))
+            positions = sorted_rows["positions"]
+        for row, entry in images:
+            sid, oid, url = entry["store_id"], entry["order_id"], entry["image_url"]
+            try:
+                if url not in image_cache:
+                    if len(image_cache) >= 12:
+                        image_cache.clear()
+                    image_cache[url] = image_bytes(url)
+                raw, ext = image_cache[url]
+                with WRITE_LOCK:
+                    key = sheet.row_key(sid,entry["store_name"],oid)
+                    row = positions.get(key, row)
+                    if _active_rows([entry]) and sheet.image_slot(row,key):
+                        sheet.write_image(row, raw, ext)
+                        result["images"] += 1
+                        orders.resolve_issue(sid, "飞书主图", oid)
+            except Exception as exc:
+                orders._issue_summary(result, sid, "飞书主图", oid, exc)
+
+    _visit_books(buckets, result, "飞书同步", process, existing_only=missing_only)

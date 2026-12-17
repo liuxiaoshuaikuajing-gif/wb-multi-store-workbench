@@ -50,6 +50,9 @@
         messages: [],
         templates: [],
         cases: [],
+        claimSearch: "",
+        claimPhase: "",
+        claimOwner: "",
         lastToken: "",
       };
     }
@@ -891,7 +894,7 @@
     if (!rows.length)
       return empty(
         "暂无投诉案件",
-        "可通过「WB 数字仲裁浏览器插件」在另一浏览器一键识别投诉页面同步至此，或点击右上角手动录入。",
+        "可从右上角录入历史案件，或使用仲裁助手登记。",
       );
     return (
       '<div class="table-scroll"><table><thead><tr><th>商品 / 案件编号</th><th>所属店铺</th><th>仲裁回复</th><th>商品处置</th>' +
@@ -935,7 +938,6 @@
   }
 
   function extensionPanel(tokData, state) {
-    const extPath = ui.settings.arbitrationExtensionPath || "";
     const tokBanner = state.lastToken
       ? '<div class="notice good"><strong>新连接令牌（请立即复制保存到浏览器插件，仅展示这一次）：</strong><div class="token-box">' +
         e(state.lastToken) +
@@ -945,9 +947,8 @@
       : "";
     let body =
       '<div class="mini-card">' +
-      '<p>WB 官方暂未开放权利持有人数字仲裁接口，无法直接从接口读取投诉单。搭配独立插件文件夹 <span class="mono">' +
-      e(extPath) +
-      "</span>，同事可在另一浏览器多店铺切换 WB 卖家后台页面，点击「识别当前投诉」自动同步案件并下载中俄双语回复 PDF，必要时一键清零下架涉诉商品。</p>" +
+      '<p>仲裁助手可登记历史案件、生成回复 PDF 和查询处置状态。下载后解压，在 Chrome 或 Edge 的扩展管理中加载文件夹，再填入工作台地址和本账号的连接令牌。</p>' +
+      '<a class="btn compact" href="/api/rights/plugin.zip" download>下载仲裁助手 ZIP</a>' +
       tokBanner;
     if (tokData.needsAdmin) {
       body +=
@@ -974,32 +975,223 @@
     return panel("WB 数字仲裁浏览器插件", body);
   }
 
+  const claimPhases = {manual_processing:"正在处置商品", manual_pdf:"回复 PDF 已生成，待上传 WB", manual_review:"商品处置待核对", checking:"逐件核验", review:"待重新核对", skipped:"已跳过", upload_check:"等待原上传回执",
+    uploaded:"附件已上传", sent_check:"回复待核对", confirmed:"WB 已确认"};
+  const epochLabel = n => n ? new Date(n*1000).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false}) : "—";
+  function automationPanel(data) {
+    const configured = data.stores.filter(s => s.providerConfigured);
+    if (!configured.length) return "";
+    const rows = configured.map(s => {
+      const state = !s.providerConfigured ? "待接入授权投诉渠道" : !s.enabled ? "已暂停" : !s.lastCheck ? "等待首次检查" : s.lastCheck>s.lastSuccess ? "上次读取失败" : "已启用";
+      const pending = data.claims.filter(c => c.store_id===s.id && !c.phase.startsWith("manual_") && !["skipped","confirmed"].includes(c.phase)).length;
+      return `<tr><td>${e(s.name)}<span class="tiny mono">${e(s.sellerSid)}</span></td><td>${e(state)}
+        <span class="tiny">${e(s.detail)}</span></td><td>${pending}</td><td>${epochLabel(s.lastSuccess)}</td>
+        <td>${btn(s.enabled?"暂停":"启用自动处理","svcToggleAutomation","","compact",
+          `data-store="${e(s.id)}" data-enable="${s.enabled?"0":"1"}" ${(!s.enabled && (!s.canWithdraw || !s.providerConfigured))?"disabled":""}`)}</td></tr>`;
+    }).join("");
+    return panel("已接入的投诉渠道",'<details class="mini-card"><summary>渠道使用说明</summary><p>已配置的渠道可自动读取该商家的新投诉，核验商品后上传附件并向 WB 回复。渠道案件会显示派发和回执状态。</p></details>' +
+      '<div class="table-scroll"><table><thead><tr><th>店铺 / WB 身份</th><th>自动处理</th><th>待处理</th><th>最近成功检查</th><th>操作</th></tr></thead><tbody>'+rows+'</tbody></table></div>',"");
+  }
+  function proofLink(store, claim, attempt, label) {
+    if (!attempt) return "";
+    const params = new URLSearchParams({store, claimId:claim, attemptId:attempt});
+    return '<a class="btn compact" href="/api/arbitration/proof?' + e(params.toString()) + '" download>' + e(label) + '</a>';
+  }
+
+  function manualReceipt(state) {
+    const receipt = state.manualLast;
+    if (!receipt) return "";
+    const row = state.automation.claims.find(c => c.store_id===receipt.store && c.claim===receipt.claim) || receipt;
+    return `<strong>${e(storeNameById(receipt.store))} · ${e(receipt.claim)}</strong> · ${e(claimPhases[row.phase] || row.phase)}
+      <p>${e(row.detail || "")}</p>` +
+      (row.phase === "manual_pdf" ? proofLink(receipt.store, receipt.claim, row.attempt, "下载回复 PDF") + '<p>请在 WB 卖家后台打开同一店铺、同一案件，上传回复 PDF 并提交。</p>' : "");
+  }
+
+  function manualPanel(state) {
+    const stores = state.automation.stores.filter(s => s.canWithdraw);
+    const instructions = '<details class="mini-card"><summary>使用说明</summary><ol>' +
+      '<li>在 WB 卖家后台打开投诉，将案件编号和全部涉诉 WB 商品编号复制到此处。多个商品可分行或用逗号分隔。</li>' +
+      '<li>核对店铺和商品后提交。工作台会在所选店铺逐仓、逐规格清零 FBS 库存，移入回收站并回读核验。已在回收站或未查到的商品会记录实际结果。</li>' +
+      '<li>完成后下载本案回复 PDF，到 WB 卖家后台的同一案件上传并提交。关闭本页后，服务器会继续处置，可稍后回来查看。</li></ol></details>';
+    if (!stores.length) return panel("手动录入并处置", instructions +
+      '<p class="panel-body">当前范围内没有可处置的正式店铺。请检查店铺授权是否有效，以及商品内容和 Marketplace 库存写权限。</p>');
+    const selector = ui.sid
+      ? '<label>处置店铺<input readonly value="' + e(storeNameById(ui.sid)) + '"><input type="hidden" name="store" value="' + e(ui.sid) + '"></label>'
+      : '<label>处置店铺<select name="store" required><option value="">请选择本案所属店铺</option>' +
+          stores.map(s=>'<option value="'+e(s.id)+'">'+e(s.name)+'</option>').join("")+'</select></label>';
+    return panel("手动录入并处置", instructions + formStart("svcManualClaim") + selector +
+      '<div class="form-grid"><label>WB 案件编号<input name="caseNo" required autocomplete="off"></label>' +
+      '<label>涉诉 WB 商品编号<textarea name="nmIds" rows="3" required placeholder="每行一个编号，或用逗号分隔，最多 100 个"></textarea></label></div>' +
+      '<p class="help">提交后将清零所填商品在本店的 FBS 库存，并将商品移入回收站。生成的回复 PDF 由你上传到 WB。</p>' +
+      '<button type="submit" class="btn danger">提交并清零下架</button></form><div id="rightsManualReceipt" class="panel-body" role="status">' +
+      manualReceipt(state) + '</div>');
+  }
+
+  function autoCaseList(data, legacy, state) {
+    const ownerFilter = !ui.sid && ui.isAdmin() && (ui.agents || []).length ? `<select name="owner" aria-label="所属主体"><option value="">全部主体</option>${[["main","主工作台"],...ui.agents.map(a=>[String(a.id),"代理 · "+(a.displayName||a.username)])].map(([id,name])=>
+      `<option value="${e(id)}" ${id===state.claimOwner?"selected":""}>${e(name)}</option>`).join("")}</select>` : "";
+    const controls = `<form class="toolbar" data-submit="svcFindClaims"><input name="q" placeholder="店铺、案件号或 WB 商品编号" value="${e(state.claimSearch)}">
+      ${ownerFilter}<select name="phase" aria-label="案件状态"><option value="">全部状态</option>${Object.entries({...claimPhases,manual:"历史登记"}).map(([key,label])=>
+        `<option value="${key}" ${state.claimPhase===key?"selected":""}>${e(label)}</option>`).join("")}</select><button class="btn">查询</button></form>`;
+    return controls + '<div id="rightsClaimRows" data-shop="' + e(ui.sid) + '">' + claimRows(data, legacy, state) +
+      '</div><p id="rightsPollNote" class="help" role="status"></p>';
+  }
+
+  function claimRows(data, legacy, state) {
+    const owners = new Map(ui.stores.map(s=>[s.id,String(s.owner_agent_id || "main")]));
+    const groups = new Map();
+    for (const r of legacy) {
+      const key = r.store_id+"|"+r.case_no;
+      if (!groups.has(key)) groups.set(key,{store_id:r.store_id,claim:r.case_no,phase:"manual",products:[],manual:[]});
+      groups.get(key).manual.push(r);
+    }
+    for (const c of data.claims) {
+      const key=c.store_id+"|"+c.claim;
+      groups.set(key,{...c,manual:groups.get(key)?.manual||[]});
+    }
+    const ordered=[...groups.values()].sort((a,b)=>Number(["confirmed","skipped","manual"].includes(a.phase))-Number(["confirmed","skipped","manual"].includes(b.phase))||(b.updated||0)-(a.updated||0));
+    const rows=ordered.filter(c => (!state.claimPhase || c.phase===state.claimPhase) && (!state.claimOwner || owners.get(c.store_id)===state.claimOwner) &&
+      [storeNameById(c.store_id),c.claim,...c.products.map(x=>x.nm),...c.manual.map(x=>x.nm_id)].join(" ").toLowerCase().includes(state.claimSearch.toLowerCase()));
+    return rows.map(c=>{
+      const products=c.products.map(p=>`<li>WB ${e(p.nm)} · ${e(({archived:"已在回收站，FBS 库存核实为零",absent:"在售及回收站均未查到",pending:"等待核实"})[p.state]||p.state)}
+        ${p.at?" · "+epochLabel(p.at):""}${p.warehouses?" · 仓库 "+e(p.warehouses.join(", "))+" · 规格 "+e(p.sizes.join(", ")):""}</li>`).join("");
+      const manual = c.phase.startsWith("manual_");
+      const pdf = (!manual || c.phase==="manual_pdf") ? proofLink(c.store_id,c.claim,c.attempt,manual?"下载回复 PDF":"下载本案核验 PDF") : "";
+      const key = JSON.stringify([c.store_id,c.claim]);
+      return `<details class="mini-card" data-claim-key="${e(key)}"><summary><strong>${e(storeNameById(c.store_id))} · ${e(c.claim)}</strong> · ${e(claimPhases[c.phase]||"历史登记")} · ${new Set([...c.products.map(p=>String(p.nm)),...c.manual.map(r=>String(r.nm_id))]).size} 件商品</summary>
+        <p>${e(c.detail||"")}${c.retry?" · 下次复查 "+epochLabel(c.retry):""}</p>${products?"<ul>"+products+"</ul>":""}${pdf}${c.phase==="manual_pdf"?"<p>请在 WB 卖家后台进入本案，上传回复 PDF 并提交。</p>":""}${c.manual.length?caseRows(c.manual):""}</details>`;
+    }).join("") || empty("暂无匹配案件","可在上方录入新案件，或调整查询条件。");
+  }
+  let claimTimer, claimRequest = 0;
+  function rightsRoot(state) {
+    const node = document.getElementById("rightsClaimRows");
+    return current === state && ui.sid === state.shop && node?.dataset.shop === ui.sid ? node : null;
+  }
+
+  function drawClaims(state) {
+    const root = rightsRoot(state);
+    if (!root) return;
+    const opened = new Set([...root.querySelectorAll("details[open][data-claim-key]")].map(el => el.dataset.claimKey));
+    root.innerHTML = claimRows(state.automation, state.cases, state);
+    for (const el of root.querySelectorAll("details[data-claim-key]")) el.open = opened.has(el.dataset.claimKey);
+    const receipt = document.getElementById("rightsManualReceipt");
+    if (receipt) receipt.innerHTML = manualReceipt(state);
+  }
+
+  function scheduleClaimPoll(state) {
+    clearTimeout(claimTimer);
+    const waiting = state.automation.claims.some(c => c.phase === "manual_processing");
+    if (!waiting) return;
+    claimTimer = setTimeout(() => {
+      if (!rightsRoot(state)) return;
+      if (document.hidden) scheduleClaimPoll(state);
+      else refreshClaims(state);
+    }, 8000);
+  }
+
+  async function refreshClaims(state, includeHistory=false) {
+    const root = rightsRoot(state);
+    if (!root) return;
+    const sequence = ++claimRequest;
+    try {
+      const [data, records] = await Promise.all([ui.api("rights/automation"), includeHistory ? ui.api("cases") : state.cases]);
+      if (sequence !== claimRequest || root !== rightsRoot(state)) return;
+      const changed = includeHistory || JSON.stringify(data.claims) !== JSON.stringify(state.automation.claims);
+      state.automation = data;
+      state.cases = records;
+      if (changed) drawClaims(state);
+      document.getElementById("rightsPollNote").textContent = "";
+    } catch (error) {
+      if (sequence !== claimRequest || root !== rightsRoot(state)) return;
+      document.getElementById("rightsPollNote").textContent = "进度更新失败，可点击刷新。" + error.message;
+    }
+    scheduleClaimPoll(state);
+  }
+
+  function claimProductIds(raw) {
+    const values = raw.trim().split(/[,，、\s]+/).filter(Boolean);
+    if (!values.length) throw Error("请填写涉诉 WB 商品编号。");
+    const ids = new Set();
+    for (const value of values) {
+      const n = Number(value);
+      if (!/^\d+$/.test(value) || !Number.isSafeInteger(n) || n <= 0)
+        throw Error("商品编号须为正整数，请检查「" + value + "」。");
+      ids.add(n);
+    }
+    if (ids.size > 100) throw Error("单个案件最多处置 100 个不同的商品编号。");
+    return [...ids];
+  }
+
+  ui.actions.svcManualClaim = async form => {
+    const state = checkContext(form);
+    if (state.submittingManual) return;
+    const store = form.elements.store.value;
+    if ((ui.sid && ui.sid !== store) || !state.automation.stores.some(s=>s.id===store && s.canWithdraw))
+      throw Error("请明确选择有处置权限的正式店铺。");
+    const caseNo = form.elements.caseNo.value.trim();
+    if (!caseNo || caseNo.length > 140 || /[\x00-\x1f\x7f-\x9f]/.test(caseNo))
+      throw Error("案件编号须为 1 至 140 个字符，不能包含控制字符。");
+    const nmIds = claimProductIds(form.elements.nmIds.value);
+    state.submittingManual = true;
+    try {
+      const result = await ui.api("rights/manual", {store, caseNo, nmIds});
+      if (current !== state || !rightsRoot(state)) return;
+      if (result.store !== store || result.claim !== caseNo) throw Error("返回的案件与录入内容不符，请在案件记录中核对。");
+      ++claimRequest;
+      let attempt = result.attempt || result.attemptId || "";
+      if (!attempt && result.pdfUrl) {
+        const pdf = new URL(result.pdfUrl, location.origin);
+        if (pdf.origin === location.origin && pdf.pathname === "/api/arbitration/proof" &&
+            pdf.searchParams.get("store") === store && pdf.searchParams.get("claimId") === caseNo) attempt = pdf.searchParams.get("attemptId") || "";
+      }
+      state.manualLast = {...result, attempt};
+      const prior = state.automation.claims.find(c=>c.store_id===store && c.claim===caseNo);
+      const accepted = {...prior, ...result, attempt, store_id:store,
+        products:result.products || prior?.products || nmIds.map(nm=>({nm,state:"pending"})),
+        retry:result.retryAt || 0, updated:result.updated || Date.now()/1000};
+      state.automation.claims = [accepted,...state.automation.claims.filter(c=>c!==prior)];
+      drawClaims(state);
+      ui.toast(claimPhases[result.phase] || "案件已录入");
+      await refreshClaims(state);
+    } finally {
+      state.submittingManual = false;
+    }
+  };
+  ui.actions.svcRefreshClaims = () => refreshClaims(scope(), true);
+  ui.actions.svcFindClaims = form => {
+    const state=scope();
+    state.claimSearch=form.elements.q.value.trim();state.claimPhase=form.elements.phase.value;
+    state.claimOwner=form.elements.owner?.value || "";
+    drawClaims(state);
+  };
+  ui.actions.svcToggleAutomation = async el=>{
+    await ui.api("rights/configure",{store:el.dataset.store,enabled:el.dataset.enable==="1"});
+    await ui.refresh();
+  };
   ui.pages.rights = async () => {
     const state = scope();
     const list = formalStores();
     if (!list.length) return ui.empty("暂无可访问的店铺", "请在店铺管理添加店铺，或联系总账户分配店铺权限。");
-    const [casesList, tokData] = await Promise.all([
+    const [casesList, tokData,automation] = await Promise.all([
       ui.api("cases"),
       ui.api("arbitration/tokens").catch(() => ({ needsAdmin: false, tokens: [] })),
+      ui.api("rights/automation"),
     ]);
+    if (current !== state || ui.sid !== state.shop) return "";
     state.cases = casesList;
-    const guide =
-      '<div class="notice">1. 在另一浏览器打开 WB 卖家后台「权利持有人 → 数字仲裁」用插件识别案件，或在下方手动录入。2. 编辑中俄双语申诉内容并导出 PDF，在原案件上传提交后点击「登记提交」。3. 需紧急下架时点击「清零下架」，工作台将通过 WB 库存与回收站接口自动完成全仓清零与回收站核对。 ' +
-      '<a target="_blank" rel="noopener noreferrer" href="https://seller.wildberries.ru/instructions/ch/ch/material/digital-arbitration-china">WB 数字仲裁说明 ↗</a></div>';
-    return (
-      heading(
+    state.automation = automation;
+    scheduleClaimPoll(state);
+    return heading(
         "侵权投诉",
-        ui.sid ? ui.store().name : `全部授权店铺案件汇总（${list.length} 店）`,
-        btn("录入案件", "svcEditCase", "plus", "primary", storeAttr(ui.sid || list[0].id)),
+        ui.sid ? ui.store().name : `全部授权正式店铺（${automation.stores.length} 店）`,
+        btn("历史案件登记", "svcEditCase", "plus", "", storeAttr(ui.sid || list[0].id)),
       ) +
-      guide +
-      extensionPanel(tokData, state) +
+      manualPanel(state) +
       panel(
-        ui.sid ? "本店案件" : `全部授权店铺案件（${state.cases.length}）`,
-        caseRows(state.cases),
-        btn("刷新", "svcRefresh", "refresh", "compact"),
-      )
-    );
+        ui.sid ? "本店案件" : "全部授权店铺案件",
+        autoCaseList(automation,state.cases,state),
+        btn("刷新", "svcRefreshClaims", "refresh", "compact"),
+      ) + automationPanel(automation) + extensionPanel(tokData,state);
   };
 
   ui.actions.svcCopyToken = async () => {

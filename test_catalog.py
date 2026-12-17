@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 import app
 import auth
+import catalog_cache as cache
+import catalog_sync
 import shared
 import wb_catalog
 import wb_ops
@@ -39,6 +41,22 @@ class OnlineCatalogTest(unittest.TestCase):
         self.other_sid = shared.save_store("未授权店", _tok("other-seller"), checked=True)
         self.store = shared.store(self.sid)
 
+    def test_stock_write_conflict_preserves_only_valid_size_identifiers(self):
+        import io
+        from urllib.error import HTTPError
+
+        path = "/api/v3/stocks/123"
+        errors = [{"code":"NotFound", "message":"Missing sizes",
+                   "data":[{"chrtId":211, "unrelated":"hidden"}, {"chrtId":212}]}]
+        with patch("urllib.request.build_opener") as opener:
+            for payload,expected in ((errors,(211,212)),([dict(errors[0],data=[{"chrtId":211},{}])],())):
+                opener.return_value.open.side_effect = HTTPError("https://example.invalid",409,"Conflict",{},
+                                                               io.BytesIO(json.dumps(payload).encode()))
+                with self.assertRaises(shared.WBError) as caught:
+                    shared.wb(self.store,"marketplace",path,"PUT",{"stocks":[]})
+                self.assertEqual(caught.exception.status,409)
+                self.assertEqual(caught.exception.wb_errors,({"code":"NotFound","message":"Missing sizes","chrtIds":expected},))
+
     def test_catalog_browse_batch_prices_stocks_trash_and_recover(self):
         stock_state = {(101, 1001): 12, (101, 1002): 5, (102, 1001): 3, (102, 1002): 0}
         trashed = set()
@@ -64,7 +82,7 @@ class OnlineCatalogTest(unittest.TestCase):
         ]
         uploads = []
 
-        def fake_wb(store, area, path, method="GET", body=None):
+        def fake_wb(store, area, path, method="GET", body=None, **kwargs):
             if area == "content" and path == "/content/v2/get/cards/list":
                 q = str((((body or {}).get("settings") or {}).get("filter") or {}).get("textSearch") or "")
                 live = [c for c in cards if c["nmID"] not in trashed and (not q or q in str(c["nmID"]) or q in c["vendorCode"])]
@@ -174,6 +192,105 @@ class OnlineCatalogTest(unittest.TestCase):
             app.post_api("catalog/prices", {"store": self.sid, "items": [{"nmId": 1, "price": 10}]}, user=staff_no_prod)
         with self.assertRaises(PermissionError):
             app.get_api("catalog", {"store": self.other_sid}, user=staff_with_prod)
+        with self.assertRaises(PermissionError):
+            app.get_api("catalog/status", {"store": self.other_sid}, user=staff_with_prod)
+        with self.assertRaises(PermissionError):
+            app.post_api("catalog/sync", {"store": self.other_sid}, user=staff_with_prod)
+        with self.assertRaises(PermissionError):
+            app.post_api("catalog/sync", {"store": self.sid}, user=staff_no_prod)
+
+    def test_price_retry_honors_deadline_keeps_last_price_and_survives_a_closed_page(self):
+        now = [1_800_000_000]
+        card = {"nmID": 123, "vendorCode": "M-12", "sizes": []}
+        price = {"nmID": 123, "discount": 25, "sizes": [{"price": 200, "discountedPrice": 150}]}
+        replies = [{"data": {"listGoods": [price]}}, shared.WBError("rate exceeded", 429, 42),
+                   {"data": {"listGoods": [{**price, "discount": 10}]}}]
+        with patch("time.time", side_effect=lambda: now[0]), patch.object(wb_ops, "_page", return_value=([card], None)), \
+             patch.object(wb_catalog, "warehouses", return_value=[]), patch.object(wb_ops, "wb", side_effect=replies) as api:
+            page = wb_catalog.catalog_page(self.store)
+            self.assertEqual(page["items"][0]["price"], 200)
+            observed = now[0]
+            now[0] += cache.FRESH + 1
+            wb_catalog.invalidate_catalog_cache()
+            page = wb_catalog.catalog_page(self.store)
+            retry_at = now[0] + 42
+            self.assertEqual(retry_at, page["sync"]["retry_at"])
+            self.assertEqual((200, observed, True), tuple(page["items"][0][k] for k in ("price","priceAt","priceStale")))
+            now[0] += 41
+            self.assertEqual(wb_catalog.catalog_page(self.store)["sync"]["retry_at"], retry_at)
+            self.assertEqual(api.call_count, 2)
+            self.assertEqual(cache.get(self.other_sid, "price", [123]), {})
+            now[0] += 1
+            with wb_ops._connection() as db:
+                db.execute("UPDATE catalog_sync SET phase='idle',due=? WHERE store_id=?", (now[0]+3600, self.sid))
+            catalog_sync.run(self.sid)
+            self.assertEqual(cache.status(self.sid)["retry_at"], 0)
+            result = wb_catalog.catalog_page(self.store)
+            self.assertEqual(result["items"][0]["discount"], 10)
+            self.assertFalse(result["items"][0]["priceStale"])
+            self.assertEqual(api.call_count, 3)
+            self.assertFalse(cache.get(self.sid, "retryPrice", [123]))
+
+    def test_interrupted_active_scan_resumes_from_saved_wb_cursor(self):
+        cursor = {"updatedAt": "2026-12-12T01:00:00Z", "nmID": 91}
+        cache.queue(self.sid)
+        revision = cache.status(self.sid)["revision"]
+        first_page = ([{"nmID": 91}], cursor)
+        with patch.object(wb_ops, "_page", side_effect=[first_page, shared.WBError("limit", 429, 60)]):
+            with self.assertRaises(shared.WBError):
+                catalog_sync._sync_cards(self.store, revision)
+        self.assertEqual(cache.page(self.sid, False, "", 10, 0)[2], 0)
+        with patch.object(wb_ops, "_page", side_effect=[([{"nmID": 90}], None), ([], None)]) as fetch:
+            catalog_sync._sync_cards(self.store, revision)
+            self.assertEqual(fetch.call_args_list[0].args[3], cursor)
+        self.assertEqual([c["nmID"] for c in cache.page(self.sid, False, "", 10, 0)[0]], [91, 90])
+
+    def test_complete_snapshot_reconciles_moves_removals_prices_and_stocks(self):
+        cards = {False: [{"nmID": 1, "title": "旧", "sizes": [{"chrtID": 11}]}, {"nmID": 2}], True: []}
+        prices = {1: 100, 2: 150, 3: 200}
+        stocks = {11: 8, 33: 10}
+        def fetch(store, area, path, method="GET", body=None, **kwargs):
+            if area == "marketplace" and path.endswith("/warehouses"):
+                return [{"id": 101, "name": "一仓"}]
+            if area == "marketplace":
+                return {"stocks": [{"chrtId": cid, "amount": stocks[cid]} for cid in body["chrtIds"]]}
+            self.assertEqual(area, "prices")
+            return {"data": {"listGoods": [{"nmID": nm, "discount": 0, "sizes": [{"price": prices[nm]}]} for nm in body["nmList"]]}}
+        def list_cards(store, search, limit, cursor=None, trash=False):
+            return cards[trash], None
+        with patch.object(wb_ops, "wb", side_effect=fetch), patch.object(wb_ops, "_page", side_effect=list_cards):
+            cache.queue(self.sid)
+            catalog_sync.run(self.sid)
+            self.assertEqual(cache.status(self.sid)["phase"], "idle")
+            self.assertEqual(wb_catalog.catalog_page(self.store, search="旧")["items"][0]["totalStock"], 8)
+            cards[False] = [{"nmID": 3, "title":"新", "sizes":[{"chrtID": 33}]}]
+            cards[True] = [{"nmID": 1, "title": "已移除"}]
+            cache.queue(self.sid)
+            with patch.object(wb_ops, "_page", side_effect=[(cards[False],None), shared.WBError("中断", 503)]):
+                with self.assertRaises(shared.WBError):
+                    catalog_sync.run(self.sid)
+            self.assertEqual(cache.page(self.sid,False,"",100,0)[2], 2)
+            self.assertEqual(cache.status(self.sid)["cardPages"], 1)
+            catalog_sync.run(self.sid)
+            result = wb_catalog.catalog_page(self.store)
+            self.assertEqual([(it["nmId"],it["price"],it["totalStock"]) for it in result["items"]], [(3,200,10)])
+            self.assertEqual([it["nmId"] for it in wb_catalog.catalog_page(self.store,trash=True)["items"]], [1])
+            self.assertEqual(wb_catalog.catalog_page(self.store,search="旧")["items"], [])
+
+    def test_cache_retention_uses_observation_time_not_last_view(self):
+        now = 1_800_000_000
+        with patch("time.time", return_value=now):
+            cache.touch(self.sid)
+            for nm, at in [(1, now-cache.RETENTION), (2, now-cache.RETENTION+1)]:
+                cache.remember(self.sid, [{"nmID":nm}], False, at)
+                cache.put(self.sid, "price", {nm: {"price":10}}, at)
+                cache.put(self.sid, "stock:9", {nm: 2}, at)
+            for _ in range(2):
+                self.assertEqual(set(cache.get(self.sid,"price",[1,2])), {2})
+            cache.cleanup()
+            with wb_ops._connection() as db:
+                self.assertEqual([r[0] for r in db.execute("SELECT nm FROM catalog_cards")], [2])
+                self.assertEqual([r[0] for r in db.execute("SELECT item FROM catalog_readings")], [2,2])
 
     def test_store_wide_price_preview_and_batch_update(self):
         goods = [
@@ -183,7 +300,7 @@ class OnlineCatalogTest(unittest.TestCase):
         ]
         sent = []
 
-        def fake_wb(store, area, path, method="GET", body=None):
+        def fake_wb(store, area, path, method="GET", body=None, **kwargs):
             if area == "prices" and path.startswith("/api/v2/list/goods/filter") and method == "GET":
                 return {"data": {"listGoods": goods}}
             if area == "prices" and path == "/api/v2/upload/task" and method == "POST":
@@ -234,7 +351,7 @@ class OnlineCatalogTest(unittest.TestCase):
             {"nmID": 4098, "vendorCode": "OTHER-TRASH", "title": "Другой товар", "sizes": [{"skus": ["SKU4098"]}]},
         ]
 
-        def fake_wb(store, area, path, method="GET", body=None):
+        def fake_wb(store, area, path, method="GET", body=None, **kwargs):
             if area == "marketplace" and path == "/api/v3/warehouses":
                 return []
             if area == "prices" and path.startswith("/api/v2/list/goods/filter"):

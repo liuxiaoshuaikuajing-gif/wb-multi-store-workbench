@@ -260,6 +260,9 @@
       });
     };
     const nextRun = beijingTime(settings.purchaseNextRun);
+    const costNextRun = beijingTime(settings.costNextRun);
+    const costLastSync = beijingTime(settings.costLastSync * 1000);
+    const lastReconcile = beijingTime(settings.purchaseReconcileLastAt * 1000);
     const since = beijingTime(settings.purchaseSince);
     const oldSinceDate = String(settings.feishu_old_since || "").slice(0, 10);
     const access =
@@ -281,21 +284,37 @@
       '" placeholder="cli_…" autocomplete="off"></label>' +
       '<label>飞书 App Secret<input type="password" name="feishuSecret" placeholder="' +
       (settings.feishuConnected ? "已保存，留空保留当前凭据" : "输入应用密钥") +
-      '" autocomplete="new-password"></label></div>';
+      '" autocomplete="new-password"></label>' +
+      '<p class="help">自建飞书应用授权必看：① 在飞书开放平台开启权限 <code>sheets:spreadsheet</code>（若链接含 <code>/wiki/</code> 还须开启 <code>wiki:wiki:readonly</code>），并点击「创建版本并发布」后生效；② 在目标飞书表格右上角「添加文档应用」里将该应用设为「可编辑」。</p></div>';
     const schedule =
       '<div class="panel-body form"><label class="check"><input name="schedule_enabled" type="checkbox"' +
       (settings.schedule_enabled === "1" ? " checked" : "") +
-      '>启用每日订单导入与采购成本回读</label><div class="form-grid">' +
+      '>启用每日订单导入、每 30 分钟自动查漏与成本轮询</label><div class="form-grid">' +
       '<label>每日导入时间（北京时间）<input type="time" name="daily_time" required value="' +
       e(settings.daily_time || "09:00") +
       '"></label>' +
-      '<label>成本检查间隔（分钟）<input type="number" min="1" max="1440" step="1" name="cost_interval" required value="' +
+      '<label>成本轮询间隔（分钟）<input type="number" min="1" max="1440" step="1" name="cost_interval" required value="' +
       e(settings.cost_interval || "1") +
-      '"></label></div><label>成本预警阈值（%）<input type="number" min="0" max="1000" step="any" name="threshold" required value="' +
+      '"></label></div>' +
+      '<label class="check"><input name="cost_schedule_enabled" type="checkbox"' +
+      (settings.cost_schedule_enabled === "1" ? " checked" : "") +
+      '>启用每日采购成本定时拉取（汇总到运营总览）</label>' +
+      '<label>每日成本拉取时间（北京时间）<input type="time" name="cost_daily_time" required value="' +
+      e(settings.cost_daily_time || "22:00") +
+      '"><span class="hint">按设定时间自动从飞书采购表拉取最新成本，汇总并展示到「运营总览」每日采购成本统计中。</span></label>' +
+      '<label>成本预警阈值（%）<input type="number" min="0" max="1000" step="any" name="threshold" required value="' +
       e(settings.threshold || "25") +
       '"><span class="hint">采购成本 ÷ 下单时人民币卖家折后价，达到阈值即预警，飞书整行标红。售价未核实时，订单显示待核价。</span></label>' +
-      '<p class="help">每日将新增 FBS 订单的单号、人民币卖家折后售价、商品图片和北京时间写入飞书。采购人员在飞书填写采购成本，工作台按间隔回读，达到阈值时在两处标记预警。</p>' +
+      '<p class="help">每日将新增 FBS 订单的单号、人民币卖家折后售价、商品图片和北京时间写入飞书。采购人员在飞书填写采购成本，工作台自动拉取到「运营总览」并标记超阈值预警。</p>' +
+      '<p class="help">首次导入时点过后，工作台每 30 分钟检查当前主体的正式店铺，拉取新增 FBS 订单并比对采购表。缺少的有效订单会补入对应分组和月份，再按北京时间下单时间从早到晚排列。老店铺同时遵循上方设置的起始日期。</p>' +
+      (lastReconcile
+        ? '<p class="help">最近查漏（北京） ' + e(lastReconcile) + '　' + e(settings.purchaseReconcileDetail) + '</p>'
+        : settings.schedule_enabled === "1" ? '<p class="help">等待首次自动查漏。</p>' : '') +
       (nextRun ? '<p class="help">下次导入（北京） ' + e(nextRun) + "</p>" : "") +
+      (costNextRun ? '<p class="help">下次每日成本拉取（北京） ' + e(costNextRun) + "</p>" : "") +
+      (costLastSync
+        ? '<p class="help">最近成本拉取 ' + e(costLastSync) + (settings.costLastDetail ? "（" + e(settings.costLastDetail) + "）" : "") + "</p>"
+        : "") +
       (since
         ? '<p class="help">自动导入下单时间自 ' + e(since) +
           "（北京）起的订单。已导出的订单会补齐后续取得的售价和图片。</p>"
@@ -312,7 +331,7 @@
         ? externalSheet(settings, "打开老店铺采购表", false, "old") ||
           ui.btn("准备老店铺表", "proc-prepare-sheet", "file", "", 'data-group="old"')
         : "") +
-      '</div><p class="panel-body help">全量导入会按店铺分组（新店铺/老店铺）分别写入对应飞书表，按月模式下自动按订单月份建 Sheet。回读成本同时自动补齐新核准的待核售价。</p>';
+      '</div><p class="panel-body help">全量导入会按店铺分组分别写入新店铺、老店铺采购表，并按北京时间下单时间从早到晚排列。按月模式下，工作台会按订单月份建 Sheet。回读成本同时自动补齐新核准的待核售价。</p>';
     const checkBtns =
       '<div class="row-actions">' +
       ui.btn("验证新店表", "proc-check-sheet", "link", "compact", 'data-group="new"') +
@@ -337,10 +356,11 @@
   ui.actions["proc-save-settings"] = async (form) => {
     const data = new FormData(form);
     const body = {};
-    for (const name of ["feishu_url", "feishu_old_url", "feishu_old_since", "daily_time", "cost_interval", "threshold"]) {
+    for (const name of ["feishu_url", "feishu_old_url", "feishu_old_since", "daily_time", "cost_daily_time", "cost_interval", "threshold"]) {
       body[name] = String(data.get(name) || "").trim();
     }
     body.schedule_enabled = data.has("schedule_enabled") ? "1" : "0";
+    body.cost_schedule_enabled = data.has("cost_schedule_enabled") ? "1" : "0";
     body.feishu_monthly = data.has("feishu_monthly") ? "1" : "0";
     const app = String(data.get("feishuApp") || "").trim();
     const secret = String(data.get("feishuSecret") || "").trim();

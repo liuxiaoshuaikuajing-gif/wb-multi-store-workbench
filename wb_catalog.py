@@ -1,34 +1,29 @@
 """Online catalog management: browse products/prices/stocks and batch update prices, warehouse stocks, or trash."""
 
-from concurrent.futures import ThreadPoolExecutor
-from threading import Lock
+from collections import defaultdict
+from threading import Lock, RLock
 import time
 from time import monotonic, sleep
 
 import shared
 import wb_ops
+import catalog_cache as cache
 
 
 _wh_cache_lock = Lock()
 _wh_cache = {}
 _WH_TTL = 60
-_index_cache_lock = Lock()
-_goods_cache = {}
-_cards_cache = {}
-_GOODS_TTL = 120
-_CARDS_TTL = 180
+_price_locks = defaultdict(RLock)
 
 
 def invalidate_catalog_cache(store_id=None):
-    with _index_cache_lock:
+    with _wh_cache_lock:
         if store_id is None:
-            _goods_cache.clear()
-            _cards_cache.clear()
+            _wh_cache.clear()
         else:
-            sid = str(store_id)
-            _goods_cache.pop(sid, None)
-            _cards_cache.pop((sid, False), None)
-            _cards_cache.pop((sid, True), None)
+            _wh_cache.pop(str(store_id), None)
+    if store_id is not None:
+        cache.queue(str(store_id), restart=True)
 
 
 def warehouses(store, force=False):
@@ -51,6 +46,7 @@ def warehouses(store, force=False):
     items.sort(key=lambda w: (w["name"], w["id"]))
     with _wh_cache_lock:
         _wh_cache[sid] = (monotonic(), items)
+    cache.put(sid, 'warehouses', {0: items}, int(time.time()))
     return [dict(w) for w in items]
 
 
@@ -70,21 +66,41 @@ def _row_price_info(row):
     }
 
 
-def _price_map(store, nm_ids):
+def _price_request(store, path, method="GET", body=None):
+    sid = store["id"]
+    with _price_locks[sid]:
+        wait = cache.status(sid).get("retry_at", 0) - int(time.time())
+        if wait > 0:
+            raise shared.WBError("WB 价格接口限流", 429, wait)
+        try:
+            result = wb_ops._ok(wb_ops.wb(store, "prices", path, method=method, body=body, retry_rate=False))
+        except shared.WBError as exc:
+            if exc.status == 429:
+                cache.limited(sid, exc.retry_after)
+            raise
+        cache.price_success(sid)
+        return wb_ops._rows(result.get("data") or {}, "listGoods")
+
+
+def _price_map(store, nm_ids, fresh_after=None):
     """Fetch price and discount metadata for nm_ids using WB's batch filter endpoint."""
     ids = [int(x) for x in dict.fromkeys(nm_ids) if int(x) > 0]
     out = {}
-    for start in range(0, len(ids), 200):
-        chunk = ids[start : start + 200]
-        data = wb_ops._ok(
-            wb_ops.wb(store, "prices", "/api/v2/list/goods/filter", method="POST", body={"nmList": chunk})
-        )
-        rows = wb_ops._rows(data.get("data") or {}, "listGoods")
-        for row in rows:
-            nm = row.get("nmID")
-            if not nm:
-                continue
-            out[int(nm)] = _row_price_info(row)
+    for start in range(0, len(ids), 1000):
+        chunk = ids[start : start + 1000]
+        with _price_locks[store["id"]]:
+            if fresh_after is not None:
+                saved = cache.get(store["id"], "price", chunk)
+                pending = cache.get(store["id"], "retryPrice", chunk)
+                out.update((nm, p) for nm, (p, at) in saved.items() if at > fresh_after and nm not in pending)
+                chunk = [nm for nm in chunk if nm not in out]
+            if chunk:
+                observed = int(time.time())
+                rows = _price_request(store, "/api/v2/list/goods/filter", "POST", {"nmList": chunk})
+                for row in rows:
+                    if row.get("nmID"):
+                        out[int(row["nmID"])] = _row_price_info(row)
+                cache.put(store["id"], "price", {nm: out.get(nm, {}) for nm in chunk}, observed)
     return out
 
 
@@ -96,21 +112,16 @@ def _matches_query(search, nm_id, vendor_code="", title=""):
     return all(tok in hay for tok in tokens)
 
 
-def _fetch_all_goods(store, force=False):
-    sid = str(store["id"])
-    now = monotonic()
-    if not force:
-        with _index_cache_lock:
-            hit = _goods_cache.get(sid)
-            if hit and now - hit[0] < _GOODS_TTL:
-                return list(hit[1])
+def _fetch_all_goods(store):
+    sid = store["id"]
     all_goods = []
     offset = 0
     seen_pages = set()
     for _ in range(50):
         path = wb_ops._query("/api/v2/list/goods/filter", limit=1000, offset=offset)
-        data = wb_ops._ok(wb_ops.wb(store, "prices", path))
-        rows = wb_ops._rows(data.get("data") or {}, "listGoods")
+        observed = int(time.time())
+        rows = _price_request(store, path)
+        cache.put(sid, "price", {int(r["nmID"]): _row_price_info(r) for r in rows}, observed)
         if not rows:
             break
         marker = tuple(r.get("nmID") for r in rows[:20])
@@ -121,117 +132,26 @@ def _fetch_all_goods(store, force=False):
         if len(rows) < 1000:
             break
         offset += len(rows)
-    with _index_cache_lock:
-        _goods_cache[sid] = (monotonic(), list(all_goods))
     return all_goods
 
 
-def _fetch_all_cards(store, trash=False, force=False):
-    sid = str(store["id"])
-    key = (sid, bool(trash))
-    now = monotonic()
-    if not force:
-        with _index_cache_lock:
-            hit = _cards_cache.get(key)
-            if hit and now - hit[0] < _CARDS_TTL:
-                return list(hit[1])
-    all_cards = []
-    cursor = None
-    seen_cursors = set()
-    for _ in range(150):
-        batch, nxt = wb_ops._page(store, "", 100, cursor, trash=bool(trash))
-        if not batch:
-            break
-        all_cards.extend(batch)
-        if not nxt:
-            break
-        marker = tuple(sorted(nxt.items()))
-        if marker in seen_cursors:
-            break
-        seen_cursors.add(marker)
-        cursor = nxt
-    with _index_cache_lock:
-        _cards_cache[key] = (monotonic(), list(all_cards))
-    return all_cards
-
-
-def _cards_for_goods(store, page_goods):
-    sid = str(store["id"])
-    now = monotonic()
-    cached_cards = None
-    with _index_cache_lock:
-        hit = _cards_cache.get((sid, False))
-        if hit and now - hit[0] < _CARDS_TTL:
-            cached_cards = hit[1]
-    if cached_cards is not None:
-        by_nm = {int(c["nmID"]): c for c in cached_cards if c.get("nmID")}
-    elif len(page_goods) <= 18:
-        by_nm = {}
-        for g in page_goods:
-            nm = int(g["nmID"])
-            rows, _ = wb_ops._page(store, str(nm), 10, None, trash=False)
-            hit_card = next((r for r in rows if int(r.get("nmID") or 0) == nm), None)
-            if hit_card:
-                by_nm[nm] = hit_card
-    else:
-        all_cards = _fetch_all_cards(store, trash=False)
-        by_nm = {int(c["nmID"]): c for c in all_cards if c.get("nmID")}
-
-    cards = []
-    for g in page_goods:
-        nm = int(g["nmID"])
-        card = by_nm.get(nm)
-        if card:
-            cards.append(card)
-        else:
-            vendor = str(g.get("vendorCode") or "")
-            cards.append({"nmID": nm, "vendorCode": vendor, "title": vendor or f"WB {nm}", "photos": [], "sizes": []})
-    return cards
-
-
 def _search_catalog(store, search, limit, cursor, trash):
-    offset = int(cursor.get("offset") or 0) if (cursor and "offset" in cursor) else 0
-    if trash:
-        all_cards = _fetch_all_cards(store, trash=True)
-        matched = [
-            c
-            for c in all_cards
-            if c.get("nmID") and _matches_query(search, c.get("nmID"), c.get("vendorCode"), c.get("title"))
-        ]
-        slice_cards = matched[offset : offset + limit]
-        nxt = {"offset": offset + limit} if offset + limit < len(matched) else None
-        return slice_cards, nxt, {}, len(matched)
-
-    try:
-        all_goods = _fetch_all_goods(store)
-    except (shared.WBError, ValueError):
-        all_goods = []
-    matched_goods = [
-        g
-        for g in all_goods
-        if g.get("nmID") and _matches_query(search, g.get("nmID"), g.get("vendorCode"))
-    ]
-    if matched_goods:
-        page_goods = matched_goods[offset : offset + limit]
-        nxt = {"offset": offset + limit} if offset + limit < len(matched_goods) else None
-        preset_prices = {int(g["nmID"]): _row_price_info(g) for g in page_goods}
-        cards = _cards_for_goods(store, page_goods)
-        return cards, nxt, preset_prices, len(matched_goods)
-
-    if offset == 0:
-        direct_cards, direct_nxt = wb_ops._page(store, search, limit, cursor if cursor and "offset" not in cursor else None, trash=False)
-        if direct_cards:
-            return direct_cards, direct_nxt, {}, None
-
-    all_cards = _fetch_all_cards(store, trash=False)
-    matched_cards = [
-        c
-        for c in all_cards
-        if c.get("nmID") and _matches_query(search, c.get("nmID"), c.get("vendorCode"), c.get("title"))
-    ]
-    slice_cards = matched_cards[offset : offset + limit]
-    nxt = {"offset": offset + limit} if offset + limit < len(matched_cards) else None
-    return slice_cards, nxt, {}, len(matched_cards)
+    offset = (cursor or {}).get("offset", 0)
+    if not trash and not (cursor and "offset" in cursor):
+        rows, more = wb_ops._page(store, search, limit, cursor)
+        if rows or cursor:
+            return rows, more, None, False
+    # A cold prefix or title search should never wait for a full-store scan.
+    # The background snapshot fills the searchable index and the UI refreshes on completion.
+    observed = int(time.time())
+    cards, more = wb_ops._page(store, "", 100, trash=trash)
+    cache.remember(store["id"], cards, trash, observed)
+    if more:
+        page, next_cursor, count = cache.page(store["id"], trash, search, limit, offset)
+        return page, next_cursor, count, True
+    matched = [c for c in cards if _matches_query(search, c["nmID"], c.get("vendorCode"), c.get("title"))]
+    end = offset + limit
+    return matched[offset:end], {"offset": end} if end < len(matched) else None, len(matched), False
 
 
 def _read_wh_stock(store, wh_id, chrt_ids):
@@ -240,25 +160,6 @@ def _read_wh_stock(store, wh_id, chrt_ids):
         group = chrt_ids[off : off + 1000]
         stocks = wb_ops._stock(store, wh_id, group)
         out.update(stocks)
-    return out
-
-
-def _stocks_by_warehouse(store, warehouse_ids, chrt_ids):
-    whs = [int(w) for w in dict.fromkeys(warehouse_ids)]
-    sizes = [int(c) for c in dict.fromkeys(chrt_ids) if int(c) > 0]
-    if not whs or not sizes:
-        return {}
-    out = {}
-    if len(whs) == 1:
-        wid = whs[0]
-        for cid, amt in _read_wh_stock(store, wid, sizes).items():
-            out[(wid, int(cid))] = int(amt)
-        return out
-    with ThreadPoolExecutor(max_workers=min(4, len(whs))) as pool:
-        futures = [(wid, pool.submit(_read_wh_stock, store, wid, sizes)) for wid in whs]
-        for wid, fut in futures:
-            for cid, amt in fut.result().items():
-                out[(wid, int(cid))] = int(amt)
     return out
 
 
@@ -283,20 +184,53 @@ def _validate_cursor(cursor, trash):
     return cursor
 
 
+def _stock_readings(store, wid, sizes, force=False):
+    sid, kind = store["id"], "stock:" + str(wid)
+    now = int(time.time())
+    saved = cache.get(sid, kind, sizes)
+    needed = [cid for cid in sizes if force or cid not in saved or saved[cid][1] <= now - cache.FRESH]
+    if needed:
+        amounts = _read_wh_stock(store, wid, needed)
+        values = {cid: amounts.get(cid, 0) for cid in needed}
+        cache.put(sid, kind, values, now)
+        saved.update((cid, (amount, now)) for cid, amount in values.items())
+    return saved
+
+
 def catalog_page(store, search="", limit=40, cursor=None, trash=False, warehouse_id=None):
     """Fetch one page of online cards enriched with prices, discounts, and warehouse stocks."""
     limit = max(1, min(int(limit or 40), 100))
     cursor = _validate_cursor(cursor, bool(trash))
     term = str(search or "").strip()
+    sid = store["id"]
+    cache.touch(sid)
+    meta = cache.status(sid)
+    observed = int(time.time())
     total_matched = None
-    prices = {}
-    if term:
-        cards, next_cursor, prices, total_matched = _search_catalog(store, term, limit, cursor, bool(trash))
-    else:
-        cards, next_cursor = wb_ops._page(store, "", limit, cursor, trash=bool(trash))
     warnings = []
+    offset = (cursor or {}).get("offset", 0)
+    if ((meta["cards_at"] > observed - cache.RETENTION and (not cursor or "offset" in cursor))
+            or (not term and cursor and "offset" in cursor)):
+        cards, next_cursor, total_matched = cache.page(sid, trash, term, limit, offset)
+    else:
+        try:
+            partial = False
+            if term:
+                cards, next_cursor, total_matched, partial = _search_catalog(store, term, limit, cursor, bool(trash))
+                if partial:
+                    warnings.append("正在建立全店索引，当前显示已缓存的匹配商品，完成后自动更新。")
+            else:
+                cards, next_cursor = wb_ops._page(store, "", limit, cursor, trash=bool(trash))
+            if not partial:
+                cache.remember(sid, cards, trash, observed)
+        except (ValueError, OSError) as exc:
+            cards, next_cursor, total_matched = cache.page(sid, trash, term, limit, offset)
+            warnings.append("暂时无法读取 WB 商品卡，显示服务器已缓存的商品：" + wb_ops.short_error(exc))
     wh_list = []
     stocks = {}
+    price_rows = {}
+    stale_prices = set()
+    page_retry = False
 
     nm_ids = [int(c["nmID"]) for c in cards if c.get("nmID")]
     chrt_ids = []
@@ -329,21 +263,33 @@ def catalog_page(store, search="", limit=40, cursor=None, trash=False, warehouse
             pass
 
     if not trash:
-        if nm_ids and not prices:
+        price_rows = cache.get(sid, "price", nm_ids)
+        pending = cache.get(sid, "retryPrice", nm_ids)
+        needed = [nm for nm in nm_ids if nm in pending or nm not in price_rows or price_rows[nm][1] <= observed - cache.FRESH]
+        if needed:
             try:
-                prices = _price_map(store, nm_ids)
+                _price_map(store, needed, fresh_after=observed - cache.FRESH)
+                price_rows = cache.get(sid, "price", nm_ids)
             except Exception as exc:
-                warnings.append("价格读取受限：" + wb_ops.short_error(exc))
+                stale_prices.update(needed)
+                if getattr(exc, "status", None) == 429:
+                    page_retry = True
+                    cache.put(sid, "retryPrice", dict.fromkeys(needed, True), observed)
+                else:
+                    warnings.append("价格读取失败：" + wb_ops.short_error(exc))
         try:
             wh_list = warehouses(store)
         except Exception as exc:
+            wh_list = cache.get(sid, "warehouses", [0]).get(0, ([], 0))[0]
             warnings.append("仓库读取受限：" + wb_ops.short_error(exc))
         target_wh_ids = [int(warehouse_id)] if warehouse_id else [w["id"] for w in wh_list[:6]]
-        if target_wh_ids and chrt_ids:
+        for wid in target_wh_ids:
             try:
-                stocks = _stocks_by_warehouse(store, target_wh_ids, chrt_ids)
+                readings = _stock_readings(store, wid, chrt_ids)
             except Exception as exc:
-                warnings.append("库存读取受限：" + wb_ops.short_error(exc))
+                readings = cache.get(sid, "stock:" + str(wid), chrt_ids)
+                warnings.append("库存读取受限，显示已缓存库存或空值：" + wb_ops.short_error(exc))
+            stocks.update(((wid, cid), value) for cid, (value, _) in readings.items())
 
     all_wh_keys = [int(w["id"]) for w in wh_list]
     if warehouse_id and int(warehouse_id) in all_wh_keys:
@@ -368,9 +314,12 @@ def catalog_page(store, search="", limit=40, cursor=None, trash=False, warehouse
             var_stocks = {}
             if cid:
                 for wid in shown_wh_ids:
-                    amt = stocks.get((wid, int(cid)), 0)
+                    amt = stocks.get((wid, int(cid)))
                     var_stocks[str(wid)] = amt
-                    card_wh_totals[str(wid)] += amt
+                    if amt is None:
+                        card_wh_totals[str(wid)] = None
+                    elif card_wh_totals[str(wid)] is not None:
+                        card_wh_totals[str(wid)] += amt
             variants.append(
                 {
                     "chrtId": cid,
@@ -379,7 +328,7 @@ def catalog_page(store, search="", limit=40, cursor=None, trash=False, warehouse
                     "stocks": var_stocks,
                 }
             )
-        pr = prices.get(nm) or {}
+        pr, price_at = price_rows.get(nm, ({}, 0))
         enriched.append(
             {
                 "nmId": nm,
@@ -388,16 +337,19 @@ def catalog_page(store, search="", limit=40, cursor=None, trash=False, warehouse
                 "photo": base_card["photo"],
                 "variants": variants,
                 "price": pr.get("price"),
+                "priceAt": price_at,
+                "priceStale": bool(price_at and nm in stale_prices),
                 "maxPrice": pr.get("maxPrice"),
                 "discount": pr.get("discount"),
                 "discountedPrice": pr.get("discountedPrice"),
                 "currency": pr.get("currency") or "",
                 "editableSizePrice": bool(pr.get("editableSizePrice")),
                 "stocks": card_wh_totals,
-                "totalStock": sum(card_wh_totals.values()),
+                "totalStock": sum(card_wh_totals.values()) if wh_list and all(v is not None for v in card_wh_totals.values()) else None,
             }
         )
 
+    sync = cache.status(sid)
     return {
         "storeId": store["id"],
         "storeName": store["name"],
@@ -408,6 +360,9 @@ def catalog_page(store, search="", limit=40, cursor=None, trash=False, warehouse
         "cursor": next_cursor,
         "totalMatched": total_matched,
         "warnings": warnings,
+        "sync": sync,
+        "pageRetryAt": max(1, sync["retry_at"]) if page_retry else 0,
+        "serverTime": int(time.time()),
     }
 
 
@@ -469,6 +424,7 @@ def _submit_price_payload(store, payload_rows, skipped, event_action="批量调�
         ", ".join(map(str, tasks)) or "—",
     )
     shared.event(event_action, detail, store["id"])
+    cache.put(store["id"], "retryPrice", {row["nmID"]: True for row in payload_rows}, int(time.time()))
     invalidate_catalog_cache(store["id"])
     return {"submitted": len(payload_rows), "skipped": skipped, "tasks": tasks, "detail": detail}
 
@@ -594,7 +550,7 @@ def batch_update_store_prices(
         except (TypeError, ValueError):
             raise ValueError("折扣调整数值必须为整数。") from None
 
-    all_goods = _fetch_all_goods(store, force=True)
+    all_goods = _fetch_all_goods(store)
 
     matched = 0
     skipped = 0
@@ -694,6 +650,7 @@ def batch_update_stocks(store, warehouse_id, updates):
                 "仓库「%s」有 %d 个规格库存回读未达目标值，请核查外部 ERP 是否覆盖库存。"
                 % (wh_info["name"], len(mismatch))
             )
+        cache.put(store["id"], "stock:" + str(wid), {row["chrtId"]: row["amount"] for row in chunk}, int(time.time()))
 
     detail = "仓库「%s」已更新并核对 %d 个规格库存（跳过无变化 %d 个）。" % (
         wh_info["name"],

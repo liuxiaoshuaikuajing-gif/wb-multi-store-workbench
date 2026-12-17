@@ -1,232 +1,278 @@
 (() => {
   "use strict";
 
-  const PRESETS = {
-    self_remove:
-      "Здравствуйте!\n\n" +
-      "Мы уважаем права интеллектуальной собственности правообладателя. " +
-      "По получении уведомления по данному обращению мы незамедлительно обнулили остатки товара на всех складах и перенесли карточку товара в корзину (сняли с продажи).\n" +
-      "Товар больше не предлагается к продаже на площадке Wildberries. Просим учесть принятые меры при рассмотрении обращения.\n\n" +
-      "说明：我方已核实权利持有人投诉信息，并已第一时间将该涉诉商品在所有仓库清零库存并移入回收站下架停售，请予以审核。",
-    lawful_source:
-      "Здравствуйте!\n\n" +
-      "Заявленный товар был приобретен на законных основаниях у официального поставщика. " +
-      "Нарушение исключительных прав правообладателя не допускалось. Подтверждающие закупочные документы готовы к представлению по дополнительному запросу.\n" +
-      "Просим рассмотреть настоящие пояснения и отклонить требования заявителя.\n\n" +
-      "说明：涉诉商品系我方通过正规渠道合法采购销售，不存在恶意侵权行为，如有需要可进一步提交采购凭证核验。",
-    non_infringe:
-      "Здравствуйте!\n\n" +
-      "Предлагаемый нами товар имеет иной дизайн, маркировку и конструктивные характеристики, не использует охраняемые средства индивидуализации заявителя и не вводит покупателей в заблуждение.\n" +
-      "В подтверждение отсутствия нарушений прикладываем пояснения по характеристикам товара. Просим отказать в удовлетворении жалобы.\n\n" +
-      "说明：我方在售商品在外观设计、品牌标识及规格参数上与投诉方主张权利对象存在明显差异，不会造成消费者混淆，请求驳回本次投诉。",
-  };
-
   const $ = (id) => document.getElementById(id);
-  let loadedStores = [];
+  const defaultBase = "http://127.0.0.1:18765";
+  let connection = null;
+  let stores = [];
+  let connectionVersion = 0;
+  let busy = false;
+  let pollTimer = 0;
+  let proofPath = "";
+  let lastCase = "";
+  const registered = new Set();
 
   function showNotice(text, tone = "") {
-    const el = $("notice");
-    el.hidden = false;
-    el.className = "notice" + (tone ? " " + tone : "");
-    el.textContent = text;
+    $("notice").textContent = text;
+    $("notice").className = "notice" + (tone ? " " + tone : "");
+    $("notice").hidden = !text;
   }
 
-  function cleanBaseUrl(raw) {
-    const val = String(raw || "").trim().replace(/\/+$/, "");
-    if (!val) throw Error("请填写工作台地址，例如 http://127.0.0.1:18765");
-    return val;
-  }
-
-  async function api(path, options = {}) {
-    const base = cleanBaseUrl($("baseUrl").value);
-    const token = String($("apiToken").value || "").trim();
-    if (!token) throw Error("请先填写从工作台「侵权投诉」页面生成的插件连接令牌");
-    const headers = { Authorization: "Bearer " + token, ...(options.headers || {}) };
-    if (options.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
-    const res = await fetch(base + "/api/" + path, { ...options, headers });
-    if (options.binary) {
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw Error(err.error || `请求失败 (${res.status})`);
-      }
-      return res;
+  function readConfig() {
+    const base = new URL($("baseUrl").value.trim() || defaultBase);
+    const local = ["localhost", "127.0.0.1"].includes(base.hostname);
+    if ((base.protocol !== "https:" && !(local && base.protocol === "http:")) ||
+        base.username || base.password || base.search || base.hash || base.pathname !== "/") {
+      throw Error("请填写工作台 HTTPS 站点地址，本机也可使用 http://127.0.0.1:18765。");
     }
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw Error(data.error || `请求失败 (${res.status})`);
+    const token = $("apiToken").value.trim();
+    if (!token.startsWith("wba_")) throw Error("请填写从工作台「侵权投诉」生成的插件令牌。");
+    return { base: base.origin, token };
+  }
+
+  async function api(config, path, options = {}, binary = false) {
+    const headers = { Authorization: "Bearer " + config.token };
+    if (options.body) headers["Content-Type"] = "application/json";
+    const res = await fetch(config.base + "/api/arbitration/" + path, {
+      ...options, headers, credentials: "omit", redirect: "error", cache: "no-store",
+    });
+    if (binary && res.ok && res.headers.get("Content-Type")?.includes("application/pdf")) return res;
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data || binary) {
+      const error = Error(data?.error || "工作台返回了无效的响应（HTTP " + res.status + "）。");
+      error.status = res.status;
+      throw error;
+    }
     return data;
   }
 
-  function matchStoreDropdown(detectedName) {
-    const sel = $("storeId");
-    if (!loadedStores.length) return;
-    const raw = String(detectedName || "").trim().toLowerCase();
-    if (!raw) return;
-    const found =
-      loadedStores.find((s) => s.name.toLowerCase() === raw) ||
-      loadedStores.find((s) => raw.includes(s.name.toLowerCase()) || s.name.toLowerCase().includes(raw));
-    if (found) sel.value = found.id;
+  function selectedStore() {
+    return stores.find((s) => s.id === $("storeId").value);
   }
 
-  async function loadConnection(quiet = false) {
+  function caseNo() {
+    return $("caseNo").value.trim();
+  }
+
+  function caseKey() {
+    return JSON.stringify([$("storeId").value, caseNo()]);
+  }
+
+  function articles() {
+    return [...new Set($("nmIds").value.trim().split(/[\s,，;；、]+/).filter(Boolean))];
+  }
+
+  function validArticles(values) {
+    return values.length > 0 && values.length <= 100 &&
+      values.every((id) => /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id)));
+  }
+
+  function refreshControls() {
+    const store = selectedStore();
+    const items = articles();
+    const known = registered.has(caseKey());
+    const valid = validArticles(items);
+    const controls = ["baseUrl", "apiToken", "btnSaveConn", "storeId", "caseNo"];
+    for (const id of controls) $(id).disabled = busy;
+    $("nmIds").disabled = busy || known;
+    $("btnSubmit").disabled = busy || !store?.canWithdraw || !caseNo() || !valid || known;
+    $("btnCheck").disabled = busy || !store || !caseNo();
+    $("btnPdf").hidden = !proofPath;
+    $("btnPdf").disabled = busy || !proofPath;
+    let summary = "请先选择案件所属店铺。";
+    if (store) {
+      if (known) summary = "当前店铺为「" + store.name + "」。可按案件编号查看进度。";
+      else if (!store.canWithdraw) summary = "「" + store.name + "」缺少有效的内容或 FBS 库存写权限，可查看已有案件。";
+      else if (items.length && !valid) summary = "请填写最多 100 个有效的正整数 WB 商品编号。";
+      else summary = "登记后将清零「" + store.name + "」" + (items.length ? "这 " + items.length + " 个" : "所填") +
+        "商品的全部 FBS 库存，并移入回收站。";
+    }
+    $("scopeSummary").textContent = summary;
+  }
+
+  function clearResult() {
+    clearTimeout(pollTimer);
+    pollTimer = 0;
+    proofPath = "";
+    showNotice("");
+    refreshControls();
+  }
+
+  function clearCase() {
+    lastCase = "";
+    $("caseNo").value = "";
+    $("nmIds").value = "";
+    clearResult();
+  }
+
+  function resetConnection() {
+    connectionVersion++;
+    connection = null;
+    stores = [];
+    registered.clear();
+    $("storeId").replaceChildren(new Option("请先测试连接加载店铺", ""));
+    $("connStatus").textContent = "未连接工作台";
+    clearCase();
+  }
+
+  async function loadConnection(save = false) {
+    resetConnection();
+    const version = connectionVersion;
     try {
-      const data = await api("arbitration/status");
-      loadedStores = data.stores || [];
-      const sel = $("storeId");
-      sel.innerHTML = loadedStores.length
-        ? loadedStores
-            .map(
-              (s) =>
-                `<option value="${s.id}">${s.name}${s.canWithdraw ? "" : "（仅可导出PDF，不可下架）"}</option>`,
-            )
-            .join("")
-        : '<option value="">当前账号下暂无授权店铺</option>';
-      $("connStatus").textContent = `已连接：${data.user || "工作台"}（${loadedStores.length} 店）`;
+      const cfg = readConfig();
+      $("connStatus").textContent = "正在连接…";
+      const result = await api(cfg, "status");
+      if (version !== connectionVersion) return;
+      if (!Array.isArray(result.stores)) throw Error("工作台未返回可操作店铺列表。");
+      stores = result.stores;
+      const first = new Option(stores.length ? "请选择案件所属店铺" : "当前账号下暂无授权店铺", "");
+      $("storeId").replaceChildren(first, ...stores.map((s) => new Option(s.name + " · " + s.id, s.id)));
+      connection = cfg;
+      $("connStatus").textContent = "已连接 " + (result.user || "工作台") + "（" + stores.length + " 店）";
       $("cfgPanel").open = false;
-      matchStoreDropdown($("detectedStore").textContent);
-      if (!quiet) showNotice("工作台连接成功，已加载可操作店铺列表。", "good");
-    } catch (err) {
-      $("connStatus").textContent = "连接失败";
-      if (!quiet) showNotice(err.message, "error");
-    }
-  }
-
-  function applyDetection(data) {
-    if (!data) return;
-    if (data.storeName) {
-      $("detectedStore").textContent = data.storeName;
-      matchStoreDropdown(data.storeName);
-    } else {
-      $("detectedStore").textContent = "未自动识别到店铺名（请在下方手动选店）";
-    }
-    if (data.caseNo) $("caseNo").value = data.caseNo;
-    if (data.nmId) $("nmId").value = data.nmId;
-  }
-
-  async function scanActiveTab() {
-    try {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (tab && tab.id && /^https:\/\/seller\.wildberries\.(cn|ru)\//i.test(tab.url || "")) {
-        const res = await chrome.tabs.sendMessage(tab.id, { type: "wbArbExtract" });
-        applyDetection(res);
-        return;
+      if (save) {
+        await chrome.storage.local.set({ wbArbBaseUrl: cfg.base, wbArbToken: cfg.token });
+        if (version === connectionVersion) showNotice("连接成功。请选择案件所属店铺。", "good");
       }
-    } catch {}
-    const cached = await chrome.storage.local.get("wbArbLastCapture");
-    if (cached && cached.wbArbLastCapture) applyDetection(cached.wbArbLastCapture);
+      refreshControls();
+    } catch (err) {
+      if (version !== connectionVersion) return;
+      resetConnection();
+      $("connStatus").textContent = "连接失败";
+      $("cfgPanel").open = true;
+      showNotice(err.message, "error");
+    }
   }
 
-  async function syncCaseToWorkbench() {
-    const storeId = $("storeId").value;
-    if (!storeId) throw Error("请先测试连接并选择对应的 WB 店铺");
-    const caseNo = $("caseNo").value.trim();
-    const nmId = $("nmId").value.trim();
-    const replyText = $("replyText").value;
-    if (!caseNo) throw Error("请填写或识别 WB 案件编号");
-    if (!/^\d+$/.test(nmId)) throw Error("请填写正确的 WB 商品编号（纯数字）");
-    return api("arbitration/recognize", {
-      method: "POST",
-      body: JSON.stringify({
-        storeId,
-        storeName: $("detectedStore").textContent,
-        caseNo,
-        nmId,
-        replyText,
-      }),
+  function checkedProof(cfg, result) {
+    const url = new URL(result.pdfUrl, cfg.base);
+    const p = url.searchParams;
+    if (url.origin !== cfg.base || url.pathname !== "/api/arbitration/proof" || url.username || url.password || url.hash ||
+        p.getAll("store").length !== 1 || p.get("store") !== result.store ||
+        p.getAll("claimId").length !== 1 || p.get("claimId") !== result.claim ||
+        p.getAll("attemptId").length !== 1 || !p.get("attemptId") ||
+        (result.attempt && p.get("attemptId") !== result.attempt)) {
+      throw Error("核验文件的店铺、案件或处置编号不匹配，请在工作台「侵权投诉」核对。");
+    }
+    return "proof?" + new URLSearchParams({ store: result.store, claimId: result.claim, attemptId: p.get("attemptId") });
+  }
+
+  function showCase(cfg, store, claim, result) {
+    if (result.store !== store.id || result.claim !== claim) {
+      throw Error("工作台返回的店铺或案件与当前选择不一致。");
+    }
+    registered.add(caseKey());
+    proofPath = "";
+    const prefix = "「" + store.name + "」案件 " + claim + "：";
+    if (result.phase === "manual_pdf") {
+      proofPath = checkedProof(cfg, result);
+      showNotice(prefix + "已生成核验 PDF。请下载后在 WB 原案件上传并提交回复。", "good");
+    } else if (result.phase === "manual_processing") {
+      showNotice(prefix + "工作台正在处理，进度将自动刷新。可关闭弹窗。" + (result.detail || ""));
+      pollTimer = setTimeout(checkProgress, 8000);
+    } else if (result.phase === "manual_review") {
+      showNotice(prefix + (result.detail || "处置暂缓，请在工作台「侵权投诉」查看需要核对的项目。"), "error");
+    } else {
+      throw Error("请在工作台「侵权投诉」查看当前处置阶段。");
+    }
+  }
+
+  async function withCase(action) {
+    const cfg = connection;
+    const store = selectedStore();
+    const claim = caseNo();
+    if (busy || !cfg || !store || !claim) return;
+    clearTimeout(pollTimer);
+    pollTimer = 0;
+    busy = true;
+    refreshControls();
+    try {
+      await action(cfg, store, claim);
+    } catch (err) {
+      showNotice(err.message, "error");
+    } finally {
+      busy = false;
+      refreshControls();
+    }
+  }
+
+  function checkProgress() {
+    return withCase(async (cfg, store, claim) => {
+      proofPath = "";
+      const qs = new URLSearchParams({ store: store.id, claimId: claim });
+      let result;
+      try {
+        result = await api(cfg, "manual?" + qs);
+      } catch (err) {
+        if ([400, 404].includes(err.status) && err.message === "本店没有该登记案件。") {
+          registered.delete(caseKey());
+          throw Error("工作台未查到本店的这起案件。请核对店铺与案件编号后登记。");
+        }
+        if (registered.has(caseKey()) && (!err.status || err.status >= 500 || err.status === 429)) {
+          pollTimer = setTimeout(checkProgress, 30000);
+          throw Error("暂时无法读取进度，30 秒后自动查询。也可在工作台「侵权投诉」查看。" + err.message);
+        }
+        throw err;
+      }
+      showCase(cfg, store, claim, result);
     });
   }
 
-  $("btnSaveConn").addEventListener("click", async () => {
-    const baseUrl = $("baseUrl").value.trim() || "http://127.0.0.1:18765";
-    const apiToken = $("apiToken").value.trim();
-    await chrome.storage.local.set({ wbArbBaseUrl: baseUrl, wbArbToken: apiToken });
-    await loadConnection(false);
+  $("btnSaveConn").addEventListener("click", () => loadConnection(true));
+  $("baseUrl").addEventListener("input", resetConnection);
+  $("apiToken").addEventListener("input", resetConnection);
+  $("storeId").addEventListener("change", clearCase);
+  $("caseNo").addEventListener("input", () => {
+    const key = caseKey();
+    if (key !== lastCase && registered.has(lastCase)) $("nmIds").value = "";
+    lastCase = key;
+    clearResult();
   });
+  $("nmIds").addEventListener("input", refreshControls);
+  $("btnCheck").addEventListener("click", checkProgress);
 
-  $("btnScan").addEventListener("click", async () => {
-    await scanActiveTab();
-    showNotice("已尝试从当前激活的 WB 卖家后台页面重新识别案件和商品编号。");
-  });
-
-  $("presetSelect").addEventListener("change", (ev) => {
-    const text = PRESETS[ev.target.value];
-    if (text) $("replyText").value = text;
-  });
-
-  $("btnPdf").addEventListener("click", async () => {
-    const btn = $("btnPdf");
-    btn.disabled = true;
+  async function submitCase(cfg, store, claim) {
+    const nmIds = articles();
+    const key = caseKey();
+    if (registered.has(key) || !store.canWithdraw || !validArticles(nmIds)) return;
+    registered.add(key);
+    let result;
     try {
-      if (!$("replyText").value.trim()) throw Error("请先填写或套用申诉回复正文，再生成 PDF");
-      const rec = await syncCaseToWorkbench();
-      const qs = new URLSearchParams({ store: rec.store.id, id: String(rec.case.id) });
-      const res = await api("arbitration/pdf?" + qs, { binary: true });
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      await chrome.downloads.download({
-        url,
-        filename: `WB-投诉回复-${rec.case.nm_id}-${rec.case.id}.pdf`,
-        saveAs: false,
+      result = await api(cfg, "manual", {
+        method: "POST", body: JSON.stringify({ store: store.id, caseNo: claim, nmIds }),
       });
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
-      showNotice(`案件 ${rec.case.case_no} 已同步到「${rec.store.name}」并开始下载 PDF 回复。`, "good");
     } catch (err) {
-      showNotice(err.message, "error");
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  $("btnShowWithdraw").addEventListener("click", () => {
-    $("confirmNmId").value = "";
-    $("withdrawBox").hidden = false;
-  });
-
-  $("btnCancelWithdraw").addEventListener("click", () => {
-    $("withdrawBox").hidden = true;
-  });
-
-  $("btnDoWithdraw").addEventListener("click", async () => {
-    const btn = $("btnDoWithdraw");
-    btn.disabled = true;
-    try {
-      const nmId = $("nmId").value.trim();
-      const confirm = $("confirmNmId").value.trim();
-      if (!nmId || confirm !== nmId) throw Error("确认输入的 WB 商品编号与上方不一致。");
-      const rec = await syncCaseToWorkbench();
-      if (!rec.canWithdraw) throw Error("所选店铺的 API 令牌缺少内容/库存写入权限，无法自动下架。");
-      showNotice("已同步案件，正在清零所有 FBS 仓库库存并移入回收站...");
-      const jobRes = await api("arbitration/withdraw", {
-        method: "POST",
-        body: JSON.stringify({
-          store: rec.store.id,
-          id: rec.case.id,
-          nmId: rec.case.nm_id,
-          confirm,
-        }),
-      });
-      for (let i = 0; i < 45; i += 1) {
-        await new Promise((r) => setTimeout(r, 1500));
-        const st = await api("arbitration/job?id=" + encodeURIComponent(jobRes.jobId));
-        if (st.state === "完成") {
-          $("withdrawBox").hidden = true;
-          showNotice(`「${rec.store.name}」商品 WB ${rec.case.nm_id} 已完成清零并移入回收站：${st.detail}`, "good");
-          return;
-        }
-        if (st.state === "失败") throw Error(st.detail || "清零下架执行失败");
+      if ([400, 401, 403, 404, 422, 429].includes(err.status)) {
+        registered.delete(key);
+        throw err;
       }
-      showNotice("清零下架任务仍在后台运行，请在工作台「侵权投诉」或「操作日志」查看最终结果。");
-    } catch (err) {
-      showNotice(err.message, "error");
-    } finally {
-      btn.disabled = false;
+      throw Error("提交结果待核对。请使用「查看进度」查询该案，也可在工作台「侵权投诉」查看。" + err.message);
     }
+    showCase(cfg, store, claim, result);
+  }
+
+  $("btnSubmit").addEventListener("click", () => {
+    if (!$("btnSubmit").disabled) return withCase(submitCase);
   });
+
+  $("btnPdf").addEventListener("click", () => withCase(async (cfg, store, claim) => {
+    if (!proofPath) return;
+    const res = await api(cfg, proofPath, {}, true);
+    const url = URL.createObjectURL(await res.blob());
+    const safeClaim = claim.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 100);
+    try {
+      await chrome.downloads.download({ url, filename: "WB-投诉核验-" + safeClaim + ".pdf", saveAs: false });
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    }
+    showNotice("「" + store.name + "」案件 " + claim + " 的 PDF 已开始下载。请在 WB 原案件上传并提交回复。", "good");
+  }));
 
   document.addEventListener("DOMContentLoaded", async () => {
     const saved = await chrome.storage.local.get(["wbArbBaseUrl", "wbArbToken"]);
-    $("baseUrl").value = saved.wbArbBaseUrl || "http://127.0.0.1:18765";
+    $("baseUrl").value = saved.wbArbBaseUrl || defaultBase;
     $("apiToken").value = saved.wbArbToken || "";
-    await scanActiveTab();
-    if (saved.wbArbToken) await loadConnection(true);
+    await chrome.storage.local.remove("wbArbLastCapture");
+    if (saved.wbArbToken) await loadConnection();
   });
 })();

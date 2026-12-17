@@ -25,7 +25,7 @@ _IMAGE_HIT_TTL = 24 * 3600
 _IMAGE_MISS_TTL = 3600
 
 
-def wb(store, area, path, method="GET", body=None):
+def wb(store, area, path, method="GET", body=None, *, retry_rate=True):
     key = (store["id"], area)
     interval = (
         1.1
@@ -42,7 +42,7 @@ def wb(store, area, path, method="GET", body=None):
         try:
             return _call_wb(store, area, path, method=method, body=body)
         except WBError as exc:
-            if exc.status != 429 or attempt or exc.retry_after > 8:
+            if exc.status != 429 or not retry_rate or attempt or exc.retry_after > 8:
                 raise
             sleep(max(interval, exc.retry_after))
 
@@ -82,6 +82,8 @@ def init_ops():
         conn.execute("BEGIN IMMEDIATE")
         if "submitted_at" not in {row["name"] for row in conn.execute("PRAGMA table_info(rights_cases)")}:
             conn.execute("ALTER TABLE rights_cases ADD COLUMN submitted_at TEXT")
+    import rights_auto
+    rights_auto.init()
 
 
 def _now():
@@ -126,7 +128,7 @@ def _card(card):
         "nmId": card["nmID"],
         "vendorCode": card.get("vendorCode", ""),
         "title": card.get("title", ""),
-        "photo": first.get("big") or first.get("c516x688") or first.get("tm") or "",
+        "photo": next((first[k] for k in ("big", "c516x688", "tm", "c246x328", "hq", "square") if first.get(k)), ""),
         "variants": variants,
     }
 

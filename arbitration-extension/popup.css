@@ -62,16 +62,6 @@ textarea {
 textarea {
   resize: vertical;
 }
-.meta-line {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-  color: #5b5369;
-  background: #f8f6fb;
-  padding: 6px 8px;
-  border-radius: 6px;
-}
 .row {
   display: flex;
   gap: 8px;
@@ -105,20 +95,8 @@ textarea {
 .btn.ghost {
   background: #f5f3fa;
 }
-.danger-box {
-  border: 1px solid #f0b8b8;
-  background: #fff5f5;
-  border-radius: 8px;
-  padding: 10px;
-  display: grid;
-  gap: 8px;
-}
-.danger-box p {
-  margin: 0;
-  font-size: 12px;
-  color: #8d1f1f;
-}
 .notice {
+  margin: 0;
   padding: 8px 10px;
   border-radius: 7px;
   font-size: 12px;
@@ -133,4 +111,10 @@ textarea {
 .notice.good {
   background: #ebf8ef;
   color: #176535;
+}
+[hidden] {
+  display: none !important;
+}
+.card p {
+  line-height: 1.5;
 }

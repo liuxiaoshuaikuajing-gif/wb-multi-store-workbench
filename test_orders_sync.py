@@ -22,6 +22,7 @@ class FakeSheet:
         self.endpoint_calls = []
         self.row_styles = {}
         self.condition_formats = {}
+        self.row_count = 30
 
     @staticmethod
     def ref(value):
@@ -43,7 +44,7 @@ class FakeSheet:
                     {
                         "sheet_id": self.tab,
                         "title": sheets.TITLE,
-                        "grid_properties": {"column_count": 18, "row_count": 30},
+                        "grid_properties": {"column_count": 18, "row_count": self.row_count},
                     }
                 )
             return {"data": {"sheets": tabs}}
@@ -52,6 +53,29 @@ class FakeSheet:
                 raise AssertionError("duplicated worksheet")
             self.tab = "TARGET"
             return {}
+        if path.endswith("/insert_dimension_range"):
+            dim = body["dimension"]
+            first = dim["startIndex"] + 1
+            count = dim["endIndex"] - dim["startIndex"]
+            self.cells = {(c,r+count if r >= first else r): v for (c,r),v in self.cells.items()}
+            self.row_count += count
+            return {"data": {}}
+        if "/values_batch_get?" in path:
+            blocks = []
+            spans = parse_qs(urlsplit(path).query)["ranges"][0].split(",")
+            for span in spans:
+                start, end = map(self.ref, span.split("!")[1].split(":"))
+                values = [[self.cells.get((c,r)) for c in range(start[0],end[0]+1)] for r in range(start[1],end[1]+1)]
+                blocks.append({"range":span, "values":values})
+            return {"data":{"valueRanges":blocks}}
+        if path.endswith("/move_dimension"):
+            source = body["source"]
+            first, last, dest = source["start_index"]+1, source["end_index"]+1, body["destination_index"]+1
+            assert 2<=dest<first<=last
+            order = list(range(first,last+1)) + list(range(dest,first))
+            positions = {row:offset for offset,row in enumerate(order,dest)}
+            self.cells = {(c,positions.get(r,r)):v for (c,r),v in self.cells.items()}
+            return {"data":{}}
         if path.endswith("/values_batch_update"):
             for entry in body["valueRanges"]:
                 key, span = entry["range"].split("!")
@@ -368,6 +392,169 @@ class OrderTests(unittest.TestCase):
             self.assertEqual(jobs.list_orders("A")[0]["warning"], "待填成本")
             self.assertEqual([fake.cells[store_col, r] for r in (2, 3)], ["一号店", "二号店"])
 
+    def test_reconcile_checks_actual_rows_status_and_scope_before_sorted_images(self):
+        from feishu_order_sort import sort_orders
+
+        self.connect_production_stores("A", "B")
+        fake = FakeSheet()
+        cols = {key: i for i, (key, _) in enumerate(sheets.FIELDS)}
+        stamps = ["2026-12-01", "2026-12-03", "2026-12-02", "2026-12-04", "2026-12-05", "2026-12-06"]
+        items = [dict(self.item, id=i, createdAt=stamp+"T00:00:00Z") for i, stamp in enumerate(stamps, 111)]
+        jobs._intake_page(self.store, items[:2], jobs._result())
+        events = []
+
+        def sort(sheet, remote, duplicates, *, agent_id, group):
+            events.append(("sort", set(remote)))
+            if ("一号店", "113") in remote:
+                self.assertEqual(remote["一号店", "113"][1]["created_at"], "2026-12-02 08:00:00")
+            return sort_orders(sheet, remote, duplicates, agent_id=agent_id, group=group)
+
+        requested = []
+        def statuses(store, area, path, method, body):
+            self.assertEqual((store["id"],path), ("A","/api/v3/orders/status"))
+            requested.extend(body["orders"])
+            return {"orders":[{"id":i, "supplierStatus":"confirm",
+                               "wbStatus":"canceled_by_carrier" if i==114 else "waiting"}
+                              for i in body["orders"] if i!=115]}
+
+        with patch("feishu_order_sort.sort_orders", side_effect=sort), patch.object(
+            sheets, "SheetClient", return_value=fake
+        ), patch.object(shared,"store",return_value=dict(self.store, connection_version=1)), patch.object(
+            jobs, "_wb", side_effect=statuses
+        ):
+            self.assertEqual(jobs.sync_feishu("A")["inserted"], 2)
+            fake.cells[cols["purchase_spec"],3] = "买家备注"
+            fake.cells[cols["purchase_url"],3] = "原链接"
+            fake.cells[cols["cost"],3] = 88
+            fake.cells[cols["seller_price"],3] = 51
+            fake.cells[18,3] = "买家自建列"
+            jobs._intake_page(self.store, items[2:], jobs._result())
+            jobs._intake_page(dict(self.store,id="B",name="另一主体"), [dict(items[2],id=991)], jobs._result())
+            with jobs.database() as conn:
+                conn.execute("UPDATE stores SET owner_agent_id=7 WHERE id='B'")
+                conn.execute("UPDATE wb_orders SET sheet_managed=1 WHERE order_id IN ('111','113','114')")
+                conn.execute("UPDATE wb_orders SET is_canceled=1 WHERE order_id='116'")
+                conn.execute("UPDATE wb_orders SET image_url='mock' WHERE order_id='113'")
+            shared.set_setting("purchase_since","2026-12-02T00:00:00+08:00")
+            def fail_image(url):
+                events.append(("image", url))
+                raise OSError("图片暂不可用")
+            with patch.object(sheets,"image_bytes", side_effect=fail_image):
+                res = jobs.reconcile_feishu(["A","B"],agent_id=None)
+            self.assertEqual((res["inserted"],res["moved"]), (1,1),res)
+            self.assertCountEqual(requested,[113,114,115])
+            self.assertEqual(events[-2][0], "sort")
+            self.assertIn(("一号店","111"), events[-2][1])
+            self.assertEqual(events[-1][0], "image")
+            self.assertEqual([fake.cells[cols["order_id"],i] for i in (2,3,4)], ["111","113","112"])
+            self.assertEqual(tuple(fake.cells[c,4] for c in (cols["purchase_spec"],cols["purchase_url"],cols["cost"],18)),
+                             ("买家备注","原链接",88,"买家自建列"))
+            before = fake.endpoint_calls.count("/open-apis/sheets/v2/spreadsheets/TESTBOOK/values_batch_update")
+            with patch.object(sheets,"image_bytes",return_value=(b"PNG","png")):
+                again = jobs.reconcile_feishu(["A","B"],agent_id=None)
+            self.assertEqual((again["inserted"],again["moved"],again["images"]), (0,0,1),again)
+            self.assertEqual(sum(path.endswith("/move_dimension") for path in fake.endpoint_calls), 1)
+            self.assertEqual(fake.endpoint_calls.count("/open-apis/sheets/v2/spreadsheets/TESTBOOK/values_batch_update"),before)
+            self.assertTrue(sheets._has_image(fake.cells[cols["image"],3]))
+            self.assertFalse(any(sheets._cell(v) == "991" for v in fake.cells.values()))
+
+    def test_new_missing_keys_require_unambiguous_shop_and_population(self):
+        self.connect_production_stores("A","B")
+        fake = FakeSheet()
+        cols = {key:i for i,(key,_) in enumerate(sheets.FIELDS)}
+        with patch.object(sheets, "SheetClient", return_value=fake):
+            jobs._intake_page(self.store,[self.item],jobs._result())
+            self.assertEqual(jobs.sync_feishu("A")["exported"],1)
+            for i,name in enumerate(("其他来源",None,"一号店","一号店"),3):
+                fake.cells[cols["order_id"],i] = str(i+110 if i<5 else 115)
+                fake.cells[cols["store_name"],i] = name
+            jobs._intake_page(self.store,[dict(self.item, id=i) for i in range(113,117)],jobs._result())
+            jobs._intake_page(dict(self.store,id="B"),[dict(self.item,id=116)],jobs._result())
+            with jobs.database() as db:
+                db.execute("UPDATE stores SET owner_agent_id=9 WHERE id='B'")
+            with patch.object(jobs,"_wb",side_effect=self.fake_wb) as wb, patch.object(shared,"store",return_value=dict(self.store,connection_version=1)):
+                result = jobs.reconcile_feishu(["A"],agent_id=None)
+            self.assertEqual(result["inserted"],0,result)
+            self.assertEqual(wb.call_count,0)
+            self.assertEqual(len(result["errors"]),4)
+
+    def test_restore_preserves_concurrent_price_and_rejects_mislabeled_cost(self):
+        self.connect_production_stores("A")
+        items=[dict(self.item,id=i) for i in (111,112,113)]
+        jobs._intake_page(self.store,items,jobs._result())
+        fake=FakeSheet()
+        cols={key:i for i,(key,_) in enumerate(sheets.FIELDS)}
+        with patch.object(sheets,"SheetClient",return_value=fake):
+            self.assertEqual(jobs.sync_feishu("A")["inserted"],3)
+            fake.cells[cols["nm_id"],3]="错位的商品"
+            fake.cells[cols["purchase_url"],3]="https://buyer.invalid/private"
+            fake.cells[cols["cost"],3]=900
+            with jobs.database() as db:
+                db.execute("UPDATE wb_orders SET seller_price='77',image_url='mock' WHERE order_id IN ('111','112')")
+            read=sheets.BusinessSheet.table
+            formula={"type":"formula","text":"=20+20"}
+            def edit_after_scan(sheet):
+                snapshot=read(sheet)
+                fake.cells[cols["seller_price"],2]=formula
+                return snapshot
+            with patch.object(sheets.BusinessSheet,"table",edit_after_scan), patch.object(sheets,"image_bytes",return_value=(b"PNG","png")):
+                result=jobs.reconcile_feishu(["A"],agent_id=None)
+            self.assertEqual(fake.cells[cols["seller_price"],2],formula)
+            self.assertEqual(result["images"],1,result)
+            self.assertTrue(result["errors"])
+            self.assertTrue(jobs.poll_costs(["A"])["errors"])
+            self.assertIsNone(next(r for r in jobs.list_orders("A") if r["order_id"]=="112")["cost"])
+            self.assertFalse(jobs.purchase_link_map(["A"]))
+
+    def test_ordinary_import_moves_late_historical_row_with_custom_columns(self):
+        self.connect_production_stores("A")
+        fake = FakeSheet()
+        with patch.object(sheets,"SheetClient",return_value=fake):
+            jobs._intake_page(self.store,[dict(self.item,createdAt="2026-12-05T00:00:00Z")],jobs._result())
+            self.assertEqual(jobs.sync_feishu("A")["inserted"],1)
+            fake.cells[17,2] = "手填备注"
+            jobs._intake_page(self.store,[dict(self.item,id=111,createdAt="2026-12-04T00:00:00Z")],jobs._result())
+            result = jobs.sync_feishu("A")
+            self.assertEqual((result["inserted"],result["moved"],result["errors"]), (1,1,[]))
+            self.assertEqual((fake.cells[0,2],fake.cells[0,3],fake.cells[17,3]), ("111","112","手填备注"))
+            self.assertEqual(jobs.sync_feishu("A")["moved"],0)
+
+    def test_unsettled_move_stops_export_and_cost_writes_until_next_snapshot(self):
+        import feishu_order_sort as sorting
+
+        self.connect_production_stores("A")
+        fake=FakeSheet()
+        with patch.object(sheets,"SheetClient",return_value=fake):
+            jobs._intake_page(self.store,[self.item],jobs._result())
+            self.assertEqual(jobs.sync_feishu("A")["inserted"],1)
+            jobs._intake_page(self.store,[dict(self.item,id=113)],jobs._result())
+            fake.cells[4,2]=60
+            with patch.object(sorting,"settle_before_write",side_effect=sheets.FeishuError("移动结果待核验")):
+                self.assertTrue(jobs.sync_feishu("A")["errors"])
+                self.assertTrue(jobs.poll_costs(["A"])["errors"])
+                self.assertIsNone(fake.cells.get((0,3)))
+                self.assertIsNone(next(r for r in jobs.list_orders("A") if r["order_id"]=="112")["cost"])
+            self.assertEqual(jobs.sync_feishu("A")["inserted"],1)
+            self.assertEqual(next(r for r in jobs.list_orders("A") if r["order_id"]=="112")["cost"],"60")
+
+    def test_archived_status_fallback_paginates_and_keeps_unique_receipts(self):
+        rows = [{"order_id":str(i),"created_at":"2020-03-20T12:00:00+08:00"} for i in range(1,5)]
+        def reply(store,area,path,method="GET",body=None):
+            if method=="POST":
+                return {"orders":[{"id":4,"supplierStatus":"confirm","wbStatus":"waiting"}]*2}
+            q=parse_qs(urlsplit(path).query)
+            self.assertEqual(q["month"],["3"])
+            if q["next"]==["0"]:
+                return {"next":17,"orders":[{"id":999,"status":{}}]}
+            self.assertEqual(q["next"],["17"])
+            return {"next":0,"orders":[{"id":1,"status":{"supplierStatus":"complete","wbStatus":"sold"}},
+                                       {"id":2,"status":{"supplierStatus":"cancel_carrier","wbStatus":"waiting"}},
+                                       {"id":3,"status":{"supplierStatus":"?","wbStatus":"?"}}]}
+        with patch.object(jobs,"_wb",side_effect=reply) as api:
+            receipts=jobs._missing_status_receipts(self.store,rows)
+        self.assertEqual(receipts,{"1":("complete","sold",0),"2":("cancel_carrier","waiting",1),"3":None,"4":None})
+        self.assertEqual(api.call_count,3)
+
     def test_sheet_drops_cached_rows_after_disconnect_or_reconnect(self):
         self.connect_production_stores("A", "B")
         for sid in ("A", "B"):
@@ -574,6 +761,39 @@ class OrderTests(unittest.TestCase):
         period = self.feed_calls[0]["selectedPeriod"]
         span = (jobs._timestamp(period["end"]) - jobs._timestamp(period["start"])).total_seconds()
         self.assertLessEqual(span, 30 * jobs.DAY + 5)
+
+    def test_rate_limited_row_move_returns_to_caller_for_fresh_coordinates(self):
+        import io
+        from urllib.error import HTTPError
+
+        client = sheets.SheetClient.__new__(sheets.SheetClient)
+        client.token = "test-token"
+        rejected = HTTPError("https://open.feishu.cn/", 429, "Rate limited",
+                             {"Retry-After": "1"}, io.BytesIO(b'{}'))
+        with patch.object(sheets, "_get_bytes", side_effect=rejected) as send, patch.object(sheets.time, "sleep") as sleep:
+            with self.assertRaises(sheets.FeishuError) as ctx:
+                client.request("/open-apis/sheets/v3/spreadsheets/book/sheets/tab/move_dimension", "POST", {})
+        self.assertEqual(ctx.exception.http_status, 429)
+        self.assertEqual(send.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_row_move_with_lost_response_does_not_repeat_through_another_route(self):
+        req = sheets.urllib.request.Request(sheets.HOST + "/open-apis/sheets/v3/spreadsheets/doc/sheets/tab/move_dimension",
+                                            data=b"{}", method="POST")
+        with patch.object(sheets.urllib.request, "getproxies", return_value={"https": "proxy"}), patch.object(
+            sheets, "_open_once", side_effect=TimeoutError("response lost")
+        ) as send:
+            with self.assertRaises(TimeoutError):
+                sheets._get_bytes(req, 100)
+        self.assertEqual(send.call_count, 1)
+
+    def test_invalid_feishu_secret_is_reported_without_echoing_credentials(self):
+        with patch.object(shared, "feishu_credentials", return_value=("cli_example", "secret-example")), patch.object(
+            sheets, "_get_bytes", return_value=b'{"code":10014,"msg":"app secret invalid"}'
+        ):
+            with self.assertRaisesRegex(sheets.FeishuError, "10014.*App Secret") as failure:
+                sheets.SheetClient(agent_id=7)
+        self.assertNotIn("secret-example", str(failure.exception))
 
     def test_get_bytes_falls_back_to_direct_on_proxy_error_and_caches_host(self):
         import urllib.error
@@ -995,6 +1215,194 @@ class OrderTests(unittest.TestCase):
             jobs._collect(store_a, now + 60, jobs._result(), history_days=30)
             self.assertEqual(len(seen_windows), 1)
             self.assertGreater(seen_windows[0][0], now - 3 * jobs.DAY)
+
+    def test_feishu_99991672_reports_missing_permission_scopes(self):
+        import io
+        import json
+        from urllib.error import HTTPError
+        from orders_feishu import FeishuError, SheetClient
+
+        body = json.dumps(
+            {
+                "code": 99991672,
+                "msg": "Access denied",
+                "error": {
+                    "permission_violations": [
+                        {"type": "action_scope_required", "subject": "wiki:wiki"},
+                        {"type": "action_scope_required", "subject": "wiki:wiki:readonly"},
+                    ]
+                },
+            }
+        ).encode("utf-8")
+
+        def fake_get_bytes(req, limit):
+            raise HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(body))
+
+        client = SheetClient.__new__(SheetClient)
+        client.token = "t-tok"
+        with patch.object(sheets, "_get_bytes", side_effect=fake_get_bytes):
+            with self.assertRaises(FeishuError) as ctx:
+                client.resolve("https://test.feishu.cn/wiki/TESTBOOK?sheet=Sheet1")
+        self.assertIn("99991672", str(ctx.exception))
+        self.assertIn("wiki:wiki:readonly", str(ctx.exception))
+
+    def test_damaged_old_header_recovers_only_known_day_and_preserves_buyer_cells(self):
+        fake = FakeSheet()
+        self.connect_production_stores("A", "B")
+        with jobs.database() as db:
+            db.execute("UPDATE stores SET store_group='old' WHERE id='A'")
+        shared.set_setting("feishu_old_url", "https://test.feishu.cn/sheets/OLD")
+        store = {"id":"A", "name":"老店"}
+        yesterday = "2026-12-15T01:00:00Z"
+        today = "2026-12-16T01:00:00Z"
+        def add(oid, stamp):
+            jobs._intake_page(store, [dict(self.item, id=oid, createdAt=stamp)], jobs._result())
+
+        cols = {k:i for i,(k,_) in enumerate(sheets.FIELDS)}
+        keys = [("A","103"),("A","104"),("A","105"),("A","106"),("A","107"),("B","108")]
+        with patch.object(sheets, "SheetClient", return_value=fake):
+            for oid in (101,102):
+                add(oid,yesterday)
+            self.assertEqual(jobs.sync_feishu("A")["inserted"],2)
+            fake.cells[0,1] = 101
+            fake.cells[cols["cost"],2] = 48.25
+            fake.cells[cols["purchase_spec"],2] = "采购手填：红色"
+            fake.cells[cols["purchase_url"],2] = "https://buyer.invalid/item"
+            original = {k:v for k,v in fake.cells.items() if k[1] <= 3}
+            for oid in (103,104,105,107,109):
+                add(oid,today)
+            add(106,yesterday)
+            jobs._intake_page({"id":"B","name":"其他店"}, [dict(self.item,id=108,createdAt=today)],jobs._result())
+            with jobs.database() as db:
+                db.execute("UPDATE wb_orders SET is_canceled=1 WHERE order_id='105'")
+            # Already present under an incomplete key: don't append another copy or change its human text.
+            fake.cells[0,4] = "107"
+            fake.cells[cols["purchase_spec"],4] = "待核对"
+            # A row which exists physically but which has no local acknowledgement.
+            fake.cells[0,5] = "104"
+            fake.cells[cols["store_name"],5] = "老店"
+            fake.cells[cols["article"],5] = self.item["article"]
+            fake.cells[cols["nm_id"],5] = str(self.item["nmId"])
+            fake.cells[cols["cost"],5] = 16.8
+            fake.cells[cols["purchase_spec"],5] = "保留红色"
+            args = dict(store_ids=["A"], business_day="2026-12-16", missing_only=True, order_keys=keys)
+            first = jobs.sync_feishu(**args)
+            self.assertEqual((first["inserted"],first["exported"]), (1,2))
+            self.assertTrue(any("107" in msg for msg in first["errors"]))
+            self.assertEqual(fake.cells[0,6],"103")
+            self.assertEqual(fake.cells[cols["purchase_spec"],5], "保留红色")
+            self.assertEqual(fake.cells[cols["cost"],5], 16.8)
+            self.assertEqual({k:v for k,v in fake.cells.items() if k[1] <= 3}, original)
+            self.assertEqual(jobs.sync_feishu(**args)["inserted"],0)
+            with jobs.database() as db:
+                indexed = {r[0]:r[1] for r in db.execute("SELECT order_id,sheet_managed FROM wb_orders")}
+            self.assertEqual({oid for oid,state in indexed.items() if state}, {"101","102","103","104"})
+            # Fail closed if a recognized order number now points to another shop or article.
+            fake.cells[cols["article"],2] = "与订单无关"
+            count = len(fake.endpoint_calls)
+            failed = jobs.sync_feishu(**args)
+            self.assertTrue(any("不一致" in msg for msg in failed["errors"]))
+            self.assertFalse(any("/values_batch_update" in p for p in fake.endpoint_calls[count:]))
+
+    def test_failed_new_workbook_does_not_block_old_and_unverified_write_is_not_acknowledged(self):
+        self.connect_production_stores("A", "B")
+        with jobs.database() as db:
+            db.execute("UPDATE stores SET store_group='old' WHERE id='B'")
+        shared.set_setting("feishu_url", "https://test.feishu.cn/sheets/NEW")
+        shared.set_setting("feishu_old_url", "https://test.feishu.cn/sheets/OLD")
+        for i,sid in enumerate(("A","B"), 1):
+            jobs._intake_page({"id":sid,"name":sid}, [dict(self.item,id=i)],jobs._result())
+        fake = FakeSheet()
+        original = fake.resolve
+        def resolve(url):
+            if url.endswith("/NEW"):
+                raise sheets.FeishuError("缺少新表权限")
+            return original(url)
+        fake.resolve = resolve
+        real_confirm = sheets.BusinessSheet.confirm_order_rows
+        def simulate_moved_row(sheet, added):
+            fake.cells[0,max(added)] = ""
+            real_confirm(sheet, added)
+        with patch.object(sheets, "SheetClient", return_value=fake):
+            with patch.object(sheets.BusinessSheet, "confirm_order_rows",simulate_moved_row):
+                result = jobs.sync_feishu()
+            self.assertEqual(result["exported"],0)
+            self.assertTrue(any("新表权限" in e for e in result["errors"]))
+            self.assertTrue(any("写后回读" in e for e in result["errors"]))
+            self.assertEqual(jobs.list_orders("B")[0]["sheet_managed"],0)
+            fake.cells[0,2] = "2"  # The platform subsequently makes the original write visible.
+            retry = jobs.sync_feishu()
+            self.assertEqual((retry["inserted"],retry["exported"]), (0,1))
+            self.assertEqual(jobs.list_orders("B")[0]["sheet_managed"],1)
+
+    def test_recover_chronological_gap_with_two_batches_unknown_outcome_and_purchase_cells(self):
+        fake = FakeSheet()
+        self.connect_production_stores("A")
+        cols = {k:i for i,(k,_) in enumerate(sheets.FIELDS)}
+        def intake(oid, stamp):
+            jobs._intake_page(self.store, [dict(self.item,id=oid,createdAt=stamp)], jobs._result())
+        intake(1,"2026-12-15T00:43:00Z")
+        intake(100,"2026-12-16T00:00:00Z")
+        with patch.object(sheets,"SheetClient",return_value=fake):
+            self.assertEqual(jobs.sync_feishu("A")["inserted"],2)
+            fake.cells[cols["purchase_spec"],3] = "手填规格"
+            for i in range(89):
+                intake(i+2,"2026-12-15T01:%02d:%02dZ" % divmod(i,60))
+            with jobs.database() as db:
+                db.execute("UPDATE wb_orders SET image_url='https://image.invalid/1' WHERE order_id NOT IN ('1','100')")
+            args = dict(store_ids=["A"], business_day="2026-12-15", missing_only=True,
+                        order_keys=[("A",str(i)) for i in range(2,91)])
+            original = fake.request
+            def fail_after_insert(path,*args):
+                result = original(path,*args)
+                if path.endswith("/insert_dimension_range"):
+                    raise ValueError("插行已生效，回执丢失")
+                return result
+            with patch.object(fake,"request",side_effect=fail_after_insert):
+                run = jobs.sync_feishu(**args)
+            self.assertTrue(run["errors"])
+            self.assertEqual(fake.cells[0,92],"100")
+            self.assertEqual(fake.cells[cols["purchase_spec"],92],"手填规格")
+            fake.cells[cols["purchase_spec"],88] = "人工临时填写"
+            conflict = jobs.sync_feishu(**args)
+            self.assertTrue(any("已有内容" in msg for msg in conflict["errors"]))
+            self.assertEqual(fake.cells[cols["purchase_spec"],88],"人工临时填写")
+            self.assertNotIn((0,3),fake.cells)
+            del fake.cells[cols["purchase_spec"],88]
+            fake.fail_write = True
+            partial = jobs.sync_feishu(**args)
+            self.assertTrue(partial["errors"])
+            self.assertEqual(fake.cells[0,3],"2")
+            self.assertEqual(fake.cells[0,77],"76")
+            self.assertNotIn((0,78),fake.cells)
+            def image_after_text(url):
+                self.assertEqual(fake.cells[0,91],"90")
+                return b"PNG","png"
+            with patch.object(sheets,"image_bytes",side_effect=image_after_text):
+                completed = jobs.sync_feishu(**args)
+            self.assertEqual((completed["inserted"],completed["exported"],completed["errors"]), (14,89,[]))
+            self.assertEqual([fake.cells[0,r] for r in range(2,93)], [str(i) for i in range(1,91)] + ["100"])
+            self.assertEqual(fake.cells[cols["purchase_spec"],92],"手填规格")
+            self.assertEqual(sum(p.endswith("/insert_dimension_range") for p in fake.endpoint_calls),1)
+            self.assertEqual(jobs.sync_feishu(**args)["inserted"],0)
+
+    def test_refuses_historical_insert_when_rows_between_anchors_are_not_order_keys(self):
+        fake = FakeSheet()
+        self.connect_production_stores("A")
+        def add(oid, stamp):
+            jobs._intake_page(self.store,[dict(self.item,id=oid,createdAt=stamp)],jobs._result())
+        add(1,"2026-12-15T00:00:00Z")
+        add(3,"2026-12-16T03:00:00Z")
+        with patch.object(sheets,"SheetClient",return_value=fake):
+            self.assertEqual(jobs.sync_feishu("A")["exported"],2)
+            fake.cells = {(col,4 if row==3 else row):v for (col,row),v in fake.cells.items()}
+            fake.cells[13,3] = "人工说明"
+            before = dict(fake.cells)
+            add(2,"2026-12-15T05:00:00Z")
+            res = jobs.sync_feishu("A",business_day="2026-12-15",missing_only=True,order_keys=[("A","2")])
+            self.assertTrue(any("锚点" in msg for msg in res["errors"]))
+            self.assertEqual(before,fake.cells)
+            self.assertFalse(any(p.endswith("/insert_dimension_range") for p in fake.endpoint_calls))
 
 
 if __name__ == "__main__":

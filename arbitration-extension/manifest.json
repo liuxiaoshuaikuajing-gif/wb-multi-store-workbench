@@ -1,29 +1,16 @@
 {
   "manifest_version": 3,
   "name": "WB Desk · 数字仲裁侵权助手",
-  "version": "1.0.0",
-  "description": "在独立浏览器切换 WB 卖家后台店铺时，一键识别权利持有人数字仲裁页面上的案件编号与涉诉商品，同步至工作台生成双语回复 PDF 或执行清零下架。",
+  "version": "1.2.0",
+  "description": "一次登记 WB 数字仲裁案件的全部涉诉商品，由工作台清零 FBS 库存、将商品移入回收站并生成核验 PDF。",
   "permissions": [
     "storage",
-    "activeTab",
     "downloads"
   ],
   "host_permissions": [
-    "https://seller.wildberries.cn/*",
-    "https://seller.wildberries.ru/*",
     "http://127.0.0.1/*",
     "http://localhost/*",
     "https://*/*"
-  ],
-  "content_scripts": [
-    {
-      "matches": [
-        "https://seller.wildberries.cn/*",
-        "https://seller.wildberries.ru/*"
-      ],
-      "js": ["content.js"],
-      "run_at": "document_idle"
-    }
   ],
   "action": {
     "default_popup": "popup.html",

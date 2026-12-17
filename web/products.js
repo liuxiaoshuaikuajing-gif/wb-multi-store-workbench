@@ -2,6 +2,22 @@
   "use strict";
   const { e, btn, heading, panel, empty, badge } = ui;
   let state = null;
+  let viewRequest = 0;
+  const timeLabel = (value) => new Date(value * 1000).toLocaleString("zh-CN", {
+    timeZone: "Asia/Shanghai", hour12: false,
+  });
+
+  function syncText(sync, now) {
+    const parts = [];
+    if (sync.retry_at > now) parts.push(`WB 价格限流，${Math.ceil(sync.retry_at - now)} 秒后自动重试`);
+    if (sync.detail && sync.due > now && sync.retry_at <= now) {
+      parts.push(`同步待重试（${Math.ceil(sync.due - now)} 秒）：${sync.detail}`);
+    } else if (sync.phase && sync.phase !== "idle") {
+      parts.push(({ cards: `正在同步在售和回收站商品（已读取 ${sync.cardPages || 0} 页）`, stocks: "正在同步仓库库存", prices: "正在同步商品价格" })[sync.phase]);
+    }
+    if (sync.synced_at) parts.push("上次全店同步 " + timeLabel(sync.synced_at));
+    return parts.join(" · ");
+  }
 
   function savedPageSize() {
     const n = Number(localStorage.getItem("wb-desk-cat-limit") || 30);
@@ -22,7 +38,6 @@
         warehouseId: "",
         pageSize: state ? state.pageSize : savedPageSize(),
         imgSize: state ? state.imgSize : savedImgSize(),
-        zoomPct: 100,
         cursor: null,
         cursorStack: [],
         warehouses: [],
@@ -47,17 +62,23 @@
     return v == null || v === "" ? "—" : "¥" + Number(v).toLocaleString("zh-CN", { maximumFractionDigits: 2 });
   }
 
+  function productDetailUrl(nmId) {
+    const id = typeof nmId === "string" ? nmId.trim() : Number.isSafeInteger(nmId) ? String(nmId) : "";
+    return /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id))
+      ? "https://www.wildberries.ru/catalog/" + id + "/detail.aspx"
+      : "";
+  }
+
   function stockCellHtml(item, st) {
     if (st.trash) return '<span class="meta">回收站中</span>';
     if (st.warehouseId) {
-      const amt = item.stocks && st.warehouseId in item.stocks ? item.stocks[st.warehouseId] : 0;
-      return `<strong>${e(amt)}</strong>`;
+      return `<strong>${e(item.stocks?.[st.warehouseId] ?? "—")}</strong>`;
     }
     const whMap = Object.fromEntries((st.warehouses || []).map((w) => [String(w.id), w.name]));
     const parts = Object.entries(item.stocks || {})
-      .map(([wid, amt]) => `<span class="tiny">${e(whMap[wid] || wid)}：${e(amt)}</span>`)
+      .map(([wid, amt]) => `<span class="tiny">${e(whMap[wid] || wid)}：${e(amt ?? "—")}</span>`)
       .join("");
-    return `<strong>${e(item.totalStock ?? 0)}</strong>` + (parts ? `<div>${parts}</div>` : "");
+    return `<strong>${e(item.totalStock ?? "—")}</strong>` + (parts ? `<div>${parts}</div>` : "");
   }
 
   function selectedItems(st) {
@@ -113,17 +134,19 @@
             : btn("调价", "catRowPrices", "", "compact", `data-nm="${e(item.nmId)}"`) +
               btn("调库存", "catRowStocks", "", "compact", `data-nm="${e(item.nmId)}"`) +
               btn("下架", "catRowTrash", "", "compact danger", `data-nm="${e(item.nmId)}"`);
-        const imgHtml = ui.productPhoto(item.photo, ui.sid, item.nmId, "thumb");
-        const zoomImg = item.photo
-          ? `<button type="button" class="img-zoom-btn" title="点击放大缩放图片" data-act="catZoomImg" data-nm="${e(item.nmId)}" data-title="${e(item.title || "")}" data-code="${e(item.vendorCode || "")}">${imgHtml}</button>`
-          : imgHtml;
+        const label = [item.title, item.vendorCode, "WB " + item.nmId].filter(Boolean).join(" · ");
+        const zoomImg = ui.productPhoto(item.photo, ui.sid, item.nmId, "thumb", label);
+        const detailUrl = productDetailUrl(item.nmId);
+        const detailLink = text => detailUrl
+          ? `<a href="${detailUrl}" target="_blank" rel="noopener noreferrer" title="${e(text)} · 在新标签页打开 WB 商品详情">${e(text)}</a>`
+          : e(text);
         return `<tr>
           <td><input type="checkbox" data-change="catToggleOne" value="${e(item.nmId)}" ${checked} aria-label="选择商品 ${e(item.nmId)}"></td>
           <td><div class="product">${zoomImg}<div>
-            <strong class="ellipsis" title="${e(item.title)}">${e(item.title || item.vendorCode || item.nmId)}</strong>
-            <span class="tiny mono">货号 ${e(item.vendorCode || "—")} · WB ${e(item.nmId)} · ${(item.variants || []).length} 规格</span>
+            <strong class="ellipsis" title="${e(item.title)}">${detailLink(item.title || item.vendorCode || item.nmId || "—")}</strong>
+            <span class="tiny mono">货号 ${e(item.vendorCode || "—")} · ${detailLink("WB " + (item.nmId ?? "—"))} · ${(item.variants || []).length} 规格</span>
           </div></div></td>
-          <td class="num">${e(priceTxt)}</td>
+          <td class="num" title="${e(item.priceAt ? '价格读取时间 ' + timeLabel(item.priceAt) : '尚未读到价格')}">${e(priceTxt)}${item.priceStale ? '<div class="tiny">缓存 ' + e(timeLabel(item.priceAt)) + '</div>' : ''}</td>
           <td class="num">${item.discount != null ? badge(discTxt, item.discount >= 49 ? "good" : "") : "—"}</td>
           <td class="num"><strong>${e(netTxt)}</strong></td>
           <td>${stockCellHtml(item, st)}</td>
@@ -138,6 +161,7 @@
   }
 
   ui.pages.products = async () => {
+    const request = ++viewRequest;
     const st = scope();
     if (!ui.sid) return ui.chooseShop();
     const s = ui.store();
@@ -151,6 +175,13 @@
     if (st.warehouseId) params.set("warehouseId", st.warehouseId);
 
     const res = await ui.api("catalog?" + params);
+    if (request !== viewRequest || st.shop !== ui.sid) return "";
+    st.sync = res.sync || {};
+    st.clockOffset = res.serverTime - Date.now() / 1000;
+    st.nextPoll = Date.now() + 5000;
+    st.pageRetryAt = res.pageRetryAt || 0;
+    st.displayedSync = st.sync.synced_at;
+    st.displayedCards = st.sync.cards_at;
     st.warehouses = res.warehouses || [];
     st.items = res.items || [];
     st.nextCursor = res.cursor || null;
@@ -214,12 +245,14 @@
 
     const headActions =
       (!st.trash && !readOnlyNote ? btn("全店调价", "catOpenStorePrices", "tag", "primary") : "") +
+      btn("同步商品", "catSync", "refresh", "", 'title="立即从 WB 同步本店商品、价格和库存。已浏览店铺每 6 小时自动同步，缓存保留 60 天。"') +
       btn("刷新列表", "catRefresh", "refresh");
 
     return (
       `<div style="--cat-img:${e(st.imgSize)}px">` +
       heading("线上商品管理", s ? s.name : "", headActions) +
       modeTabs +
+      `<div class="notice" id="catSyncStatus" data-view="${request}">${e(syncText(st.sync, res.serverTime))}</div>` +
       notices +
       panel(
         st.trash ? "回收站商品" : "在售商品列表（点击任意图片可放大自由缩放）",
@@ -230,6 +263,52 @@
   };
 
   ui.actions.catRefresh = () => ui.refresh();
+  ui.actions.catSync = async (el) => {
+    const st = scope();
+    el.disabled = true;
+    try {
+      const res = await ui.api("catalog/sync", { store: st.shop });
+      if (st.shop !== ui.sid || state !== st) return;
+      st.sync = res.sync;
+      st.nextPoll = Date.now();
+      ui.toast("已安排本店商品同步，可继续浏览。");
+    } finally {
+      el.disabled = false;
+    }
+  };
+
+  // The server owns the cooldown. Countdown ticks never call WB.
+  setInterval(async () => {
+    const node = document.getElementById("catSyncStatus");
+    const st = state;
+    if (!node || !st?.sync || document.hidden || st.shop !== ui.sid ||
+        Number(node.dataset.view) !== viewRequest || document.getElementById("main")?.getAttribute("aria-busy") === "true") return;
+    const now = Date.now() / 1000 + st.clockOffset;
+    node.textContent = syncText(st.sync, now);
+    if (st.statusBusy) return;
+    const form = document.querySelector('form[data-submit="catSearch"]');
+    const editing = document.querySelector("dialog[open]") || (form && form.elements.q.value !== st.search);
+    if (!editing && ((st.pageRetryAt && now >= st.pageRetryAt) ||
+        st.displayedSync !== st.sync.synced_at || st.displayedCards !== st.sync.cards_at)) {
+      st.pageRetryAt = 0;
+      st.statusBusy = true;
+      try { await ui.refresh(); } finally { st.statusBusy = false; }
+      return;
+    }
+    if (Date.now() < st.nextPoll) return;
+    st.nextPoll = Date.now() + (st.sync.phase === "idle" ? 60000 : 5000);
+    st.statusBusy = true;
+    try {
+      const res = await ui.api("catalog/status?store=" + encodeURIComponent(st.shop));
+      if (!node.isConnected || Number(node.dataset.view) !== viewRequest || st.shop !== ui.sid) return;
+      st.sync = res.sync;
+      st.clockOffset = res.serverTime - Date.now() / 1000;
+    } catch {
+      st.nextPoll = Date.now() + 15000;
+    } finally {
+      st.statusBusy = false;
+    }
+  }, 1000);
   ui.actions.catPickLimit = (el) => {
     const n = Number(el.value);
     const st = scope();
@@ -248,59 +327,6 @@
     const wrap = document.querySelector("[style*='--cat-img']");
     if (wrap) wrap.style.setProperty("--cat-img", st.imgSize + "px");
   };
-  function applyImgZoom(nextPct) {
-    const st = scope();
-    const clamped = Math.max(40, Math.min(400, Math.round(nextPct)));
-    st.zoomPct = clamped;
-    const img = document.getElementById("catZoomTarget");
-    const label = document.getElementById("catZoomPct");
-    if (img) {
-      const baseH = 380;
-      img.style.height = Math.round((baseH * clamped) / 100) + "px";
-      img.style.width = "auto";
-    }
-    if (label) label.textContent = clamped + "%";
-  }
-  ui.actions.catZoomImg = (el) => {
-    const nm = el.dataset.nm || "";
-    const title = el.dataset.title || "";
-    const code = el.dataset.code || "";
-    const src = "/api/product-image?" + new URLSearchParams({ store: ui.sid, nm });
-    scope().zoomPct = 100;
-    ui.modal(
-      `商品图片预览 · ${code || "WB " + nm}`,
-      `<div class="stack-panels">
-        <div class="meta">${e(title || "商品")}（货号 ${e(code || "—")} · WB ${e(nm)} · 支持鼠标滚轮或下方按钮缩放）</div>
-        <div id="catZoomStage" class="img-lightbox-stage">
-          <img id="catZoomTarget" src="${e(src)}" referrerpolicy="no-referrer" alt="商品大图">
-        </div>
-        <div class="row-actions">
-          ${btn("缩小 -25%", "catZoomStep", "", "compact", 'data-delta="-25"')}
-          ${btn("50%", "catZoomSet", "", "compact", 'data-pct="50"')}
-          ${btn("100%", "catZoomSet", "", "compact primary", 'data-pct="100"')}
-          ${btn("150%", "catZoomSet", "", "compact", 'data-pct="150"')}
-          ${btn("250%", "catZoomSet", "", "compact", 'data-pct="250"')}
-          ${btn("放大 +25%", "catZoomStep", "", "compact", 'data-delta="25"')}
-          <span class="meta">当前：<strong id="catZoomPct">100%</strong></span>
-          ${btn("关闭", "close")}
-        </div>
-      </div>`,
-    );
-    applyImgZoom(100);
-    const stage = document.getElementById("catZoomStage");
-    if (stage) {
-      stage.addEventListener(
-        "wheel",
-        (ev) => {
-          ev.preventDefault();
-          applyImgZoom(scope().zoomPct + (ev.deltaY < 0 ? 15 : -15));
-        },
-        { passive: false },
-      );
-    }
-  };
-  ui.actions.catZoomStep = (el) => applyImgZoom(scope().zoomPct + Number(el.dataset.delta || 0));
-  ui.actions.catZoomSet = (el) => applyImgZoom(Number(el.dataset.pct || 100));
   ui.actions.catView = (el) => {
     const st = scope();
     st.trash = el.dataset.trash === "1";
@@ -464,6 +490,9 @@
     const dMode = form.elements.discMode.value;
     const dVal = form.elements.discVal.value.trim();
     if (pMode === "keep" && dMode === "keep") throw Error("请至少选择修改原价或修改折扣。");
+    if (["pct", "delta"].includes(pMode) && items.some(it => it.priceStale || it.price == null)) {
+      throw Error("相对调价需要当前原价，请等价格读取成功后再提交。");
+    }
     const plan = calcPricePlan(items, pMode, pVal, dMode, dVal);
     if (plan.some((r) => !r.valid)) throw Error("存在无效的目标价格或折扣（原价须 >= 1，折扣须 0-99）。");
     const payload = plan.map((r) => {
@@ -483,10 +512,10 @@
     for (const it of items) {
       for (const v of it.variants || []) {
         if (!v.chrtId) continue;
-        const cur = v.stocks && whId in v.stocks ? Number(v.stocks[whId]) : 0;
+        const cur = v.stocks?.[whId] ?? null;
         let next = cur;
         if (mode === "fixed" && val !== "") next = Math.max(0, Math.round(Number(val)));
-        else if (mode === "delta" && val !== "") next = Math.max(0, Math.round(cur + Number(val)));
+        else if (mode === "delta" && val !== "" && cur !== null) next = Math.max(0, Math.round(cur + Number(val)));
         rows.push({
           nmId: it.nmId,
           vendorCode: it.vendorCode,
@@ -514,10 +543,10 @@
       .slice(0, 60)
       .map(
         (r) =>
-          `<tr><td><strong>${e(r.vendorCode || r.nmId)}</strong><span class="tiny mono">规格 ${e(r.techSize)} (${e(r.chrtId)})</span></td><td class="num">${e(r.cur)}</td><td class="num">${
+          `<tr><td><strong>${e(r.vendorCode || r.nmId)}</strong><span class="tiny mono">规格 ${e(r.techSize)} (${e(r.chrtId)})</span></td><td class="num">${e(r.cur ?? "—")}</td><td class="num">${
             mode === "per_sku"
-              ? `<input type="number" min="0" max="100000" step="1" name="sku_${e(r.chrtId)}" value="${e(r.cur)}" style="width:90px">`
-              : `<b>${e(r.next)}</b>`
+              ? `<input type="number" min="0" max="100000" step="1" name="sku_${e(r.chrtId)}" value="${e(r.cur ?? "")}" style="width:90px">`
+              : `<b>${e(r.next ?? "—")}</b>`
           }</td></tr>`,
       )
       .join("");
@@ -570,7 +599,7 @@
       let amt = r.next;
       if (mode === "per_sku") {
         const inp = form.elements["sku_" + r.chrtId];
-        amt = inp ? Number(inp.value) : r.cur;
+        amt = inp ? (inp.value.trim() ? Number(inp.value) : null) : r.cur;
       }
       if (!Number.isInteger(amt) || amt < 0 || amt > 100000) {
         throw Error("所有规格的目标库存须为 0 至 100,000 的整数。");

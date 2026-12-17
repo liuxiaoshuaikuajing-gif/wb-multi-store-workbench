@@ -40,7 +40,6 @@ class AuthAndMultiStoreTest(unittest.TestCase):
 
         with wb_ops._msg_cache_lock:
             wb_ops._msg_cache.clear()
-        app.load_thumbnail.cache_clear()
 
         shared.init()
         auth.init()
@@ -80,6 +79,136 @@ class AuthAndMultiStoreTest(unittest.TestCase):
             raw = exc.read()
             payload = json.loads(raw.decode("utf-8")) if raw else {}
             return exc.code, payload
+
+    def test_claims_provider_is_store_scoped_and_separate_from_agent_plugin(self):
+        import hashlib
+        import io
+        import zipfile
+        base = self._start_server()
+        browser = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        service = build_opener()
+        self._req(browser,base,"/api/auth/setup",{"username":"owner","password":"owner-pass"})
+        code, bundle = self._req(browser,base,"/api/rights/plugin.zip",binary=True)
+        self.assertEqual(code,200)
+        with zipfile.ZipFile(io.BytesIO(bundle)) as package:
+            self.assertIn("arbitration-extension/manifest.json",package.namelist())
+        _, normal = self._req(browser,base,"/api/arbitration/token",{"label":"Test"})
+        path = "/api/arbitration/heartbeat"
+        body = {"store":self.s1_id,"ok":True}
+        self.assertEqual(self._req(service,base,path,body,{"Authorization":"Bearer "+normal["token"]})[0],403)
+        key = "test-provider-key-" * 3
+        headers = {"Authorization":"Bearer "+key}
+        with patch.dict(os.environ,{"WB_CLAIMS_PROVIDER_KEYS":json.dumps({self.s1_id:hashlib.sha256(key.encode()).hexdigest()})}):
+            _, result = self._req(service,base,"/api/arbitration/status",headers=headers)
+            self.assertEqual([r["id"] for r in result["stores"]],[self.s1_id])
+            self.assertEqual(self._req(service,base,path,dict(body,store=self.s2_id),headers)[0],403)
+            self.assertEqual(self._req(browser,base,"/api/rights/configure",dict(body,enabled=True))[0],200)
+            self.assertEqual(self._req(service,base,path,body,headers)[0],200)
+
+    def test_manual_case_routes_share_the_queue_and_enforce_user_store_scope(self):
+        base = self._start_server()
+        owner = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        staff = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        plugin = build_opener()
+        self._req(owner, base, "/api/auth/setup", {"username":"owner","password":"owner-pass"})
+        auth.save_user({"username":"clerk","password":"clerk-pass","permissions":["rights"],
+                        "storeScope":"selected","allowedStores":[self.s1_id]})
+        self._req(staff, base, "/api/auth/login", {"username":"clerk","password":"clerk-pass"})
+        _, creds = self._req(staff, base, "/api/arbitration/token", {"label":"Manual test"})
+        headers = {"Authorization":"Bearer "+creds["token"]}
+        case = {"store":self.s1_id,"caseNo":"WB-1001","nmIds":[12345,67890]}
+        manual_path = "/api/arbitration/manual"
+        with patch.dict(os.environ,{"WB_CLAIMS_PROVIDER_KEYS":"{}"}), patch.object(wb_ops,"wb") as remote:
+            self.assertEqual(self._req(plugin,base,manual_path,case)[0],401)
+            self.assertEqual(self._req(staff,base,"/api/rights/manual",dict(case,store=self.s2_id))[0],403)
+            self.assertEqual(self._req(plugin,base,manual_path,dict(case,store=self.s2_id),headers)[0],403)
+            code, first = self._req(staff,base,"/api/rights/manual",case)
+            self.assertEqual(code,200,first)
+            self.assertEqual(first["phase"],"manual_processing")
+            code, again = self._req(plugin,base,manual_path,dict(case,nmIds=["67890","12345"]),headers)
+            self.assertEqual((code,again["store"],again["claim"]),(200,self.s1_id,"WB-1001"))
+            status_url = manual_path+"?store="+self.s1_id+"&claimId=WB-1001"
+            code, status = self._req(plugin,base,status_url,headers=headers)
+            self.assertEqual((code,status["phase"]),(200,"manual_processing"))
+            self.assertEqual(self._req(plugin,base,status_url.replace(self.s1_id,self.s2_id),headers=headers)[0],403)
+            self.assertEqual(self._req(staff,base,"/api/rights/manual",dict(case,nmIds=[11111]))[0],400)
+            remote.assert_not_called()
+
+        trashed = set()
+        quantities = {1:{71:4,72:0}, 2:{71:3,72:8}}
+        def seller_api(store, area, path, method="GET", body=None, **kwargs):
+            self.assertEqual(store["id"], self.s1_id)
+            if path.startswith("/content/v2/get/cards/"):
+                nm = int(body["settings"]["filter"]["textSearch"])
+                present = nm==12345 and path.endswith("/trash")==bool(nm in trashed)
+                return {"cards":[{"nmID":nm,"sizes":[{"chrtID":71},{"chrtID":72}]}] if present else []}
+            if path == "/api/v3/warehouses":
+                return [{"id":w,"deliveryType":1} for w in quantities]
+            if path.startswith("/api/v3/stocks/"):
+                stock = quantities[int(path.rsplit("/",1)[1])]
+                if method=="POST":
+                    return {"stocks":[{"chrtId":i,"amount":stock[i]} for i in body["chrtIds"]]}
+                self.assertEqual(method,"PUT")
+                for item in body["stocks"]:
+                    self.assertEqual(item["amount"],0)
+                    stock[item["chrtId"]]=0
+                return {}
+            self.assertEqual((method,path,body),("POST","/content/v2/cards/delete/trash",{"nmIDs":[12345]}))
+            self.assertFalse(trashed)
+            self.assertTrue(all(n==0 for stock in quantities.values() for n in stock.values()))
+            trashed.add(12345)
+            return {}
+
+        with patch.object(wb_ops,"wb",side_effect=seller_api):
+            for _ in range(4):
+                if not app.rights_auto.run_manual_one():
+                    break
+            code, status = self._req(plugin,base,status_url,headers=headers)
+            self.assertEqual((code,status["phase"]),(200,"manual_pdf"),status)
+            self.assertEqual([p["state"] for p in status["products"]],["archived","absent"])
+            self.assertEqual(trashed,{12345})
+        for opener, creds in ((plugin,headers),(staff,None)):
+            code, pdf = self._req(opener,base,status["pdfUrl"],headers=creds,binary=True)
+            self.assertEqual(code,200)
+            self.assertTrue(pdf.startswith(b"%PDF-") and b"%%EOF" in pdf)
+        self.assertEqual(self._req(plugin,base,status["pdfUrl"].replace(self.s1_id,self.s2_id),headers=headers)[0],403)
+
+    def test_private_image_validation_checks_permissions_before_serving_cached_bytes(self):
+        import catalog_cache
+        import image_cache
+
+        catalog_cache.init()
+        image_cache.init()
+        base = self._start_server()
+        owner = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        staff = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        self.assertEqual(200, self._req(owner, base, "/api/auth/setup", {"username":"owner", "password":"owner-pass"})[0])
+        auth.save_user({"username":"worker", "password":"worker-pass", "permissions":["orders", "products"],
+                        "storeScope":"selected", "allowedStores":[self.s2_id]})
+        self.assertEqual(200, self._req(staff, base, "/api/auth/login", {"username":"worker", "password":"worker-pass"})[0])
+        photo = "https://basket-01.wbbasket.ru/vol1/part1/111/images/"
+        catalog_cache.remember(self.s1_id, [{"nmID":111, "photos":[{"tm":photo+"tm/1.webp", "big":photo+"big/1.webp"}]}],
+                               False, int(time.time()))
+        order = "/api/order-image?store=" + self.s1_id + "&order=ord-1&size=thumb"
+        product = "/api/product-image?store=" + self.s1_id + "&nm=111&size="
+        def fetch(req, limit):
+            return b"RIFF0000WEBP" + req.full_url.encode("ascii")
+        with patch("orders_feishu._get_bytes", side_effect=fetch) as cdn:
+            with owner.open(base + order) as response:
+                thumb = response.read()
+                tag = response.headers["ETag"]
+                self.assertIn("private", response.headers["Cache-Control"])
+                self.assertEqual(response.headers["Vary"], "Cookie")
+            self.assertIn(b"/tm/", thumb)
+            headers = {"If-None-Match":"W/" + tag}
+            self.assertEqual(304, self._req(owner, base, product+"thumb", headers=headers, binary=True)[0])
+            self.assertEqual(403, self._req(staff, base, order, headers=headers, binary=True)[0])
+            self.assertEqual(403, self._req(staff, base, product+"thumb", headers=headers, binary=True)[0])
+            self.assertEqual(1, cdn.call_count)
+            status, full = self._req(owner, base, product+"full", headers=headers, binary=True)
+            self.assertEqual(status, 200)
+            self.assertIn(b"/big/", full)
+            self.assertEqual(2, cdn.call_count)
 
     def test_rbac_store_isolation_and_arbitration_http_flow(self):
         base = self._start_server()
@@ -499,12 +628,23 @@ class SubAccountLogsAndAgentPlatformTest(unittest.TestCase):
         self.assertEqual(403, self._req(agent_op, base, "/api/agents")[0])
         self.assertEqual(403, self._req(agent_op, base, "/api/orders?store=" + self.root_sid)[0])
 
-        # Agent adds a store -> bound to owner_agent_id = agent.id
-        with patch.object(shared, "check_store", return_value="星海一店"):
+        # Exercise WB's registration-region check through both agent binding routes.
+        with patch.object(shared, "wb", return_value={"country": "hk", "tradeMark": "星海一店"}):
             status, added = self._req(agent_op, base, "/api/stores/add", {"name": "星海一店", "token": self.agent_sid_token, "group": "new"})
         self.assertEqual(200, status)
         agent_sid = added["id"]
         self.assertEqual(agent["id"], shared.store(agent_sid)["owner_agent_id"])
+        with patch.object(shared, "wb", return_value={"country": " HK ", "name": "星海一店"}):
+            status, checked = self._req(agent_op, base, "/api/stores/check", {"store": agent_sid})
+        self.assertEqual((status, checked["message"]), (200, "连接成功 · 星海一店"))
+        for region in ("CN", None):
+            with self.subTest(region=region), patch.object(shared, "wb", return_value={"country": region}):
+                self.assertEqual(shared.check_store({"sandbox": False}), "WB 店铺")
+        with patch.object(shared, "wb", return_value={"country": "ru"}):
+            foreign = _fake_token("foreign-seller")
+            status, _ = self._req(agent_op, base, "/api/stores/add", {"token": foreign})
+        self.assertEqual(status, 400)
+        self.assertNotIn(shared.token_meta(foreign)["id"], [s["id"] for s in shared.stores()])
 
         # Agent configures isolated Feishu URL -> does NOT leak into or overwrite root settings!
         status, ag_cfg = self._req(agent_op, base, "/api/settings", {"feishu_url": "https://abc.feishu.cn/sheets/AGENT123", "threshold": "35"})
@@ -555,6 +695,118 @@ class SubAccountLogsAndAgentPlatformTest(unittest.TestCase):
         self.assertEqual(200, self._req(admin_op, base, "/api/agents/save", {"id": agent["id"], "enabled": False})[0])
         self.assertEqual(401, self._req(agent_op, base, "/api/init")[0])
         self.assertEqual(401, self._req(agent_staff_op, base, "/api/init")[0])
+
+    def test_agent_orders_overview_and_jobs_never_leak_root_data(self):
+        base = self._start_server()
+        admin_op = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        ag1_op = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        ag2_op = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        ag1_staff_op = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+
+        self.assertEqual(200, self._req(admin_op, base, "/api/auth/setup", {"username": "boss", "password": "pw-boss-123"})[0])
+        today_str = app.datetime.now(app.workflow.CN).date().isoformat()
+        with closing(shared.db()) as c, c:
+            c.execute(
+                """INSERT INTO wb_orders(store_id,order_id,store_name,created_at,nm_id,article,seller_price,order_amount,cost,is_canceled)
+                   VALUES(?,'root-ord-1','总部直营店',?,'111','ROOT-ART','100','90','20',0)""",
+                (self.root_sid, f"{today_str}T10:00:00+08:00"),
+            )
+            c.execute("INSERT INTO jobs(kind,state,detail,created,agent_id) VALUES('总部同步','完成','secret',1000,NULL)")
+
+        status, ag1 = self._req(ag1_op, base, "/api/agents/save", None)  # admin creates both agents
+        self.assertEqual(401, status)
+        _, ag1 = self._req(admin_op, base, "/api/agents/save", {"username": "agent_a", "displayName": "示例甲", "password": "pw-agent_a-123"})
+        _, ag2 = self._req(admin_op, base, "/api/agents/save", {"username": "agent_b", "displayName": "示例乙", "password": "pw-agent_b-123"})
+
+        self.assertEqual(200, self._req(ag1_op, base, "/api/auth/login", {"username": "agent_a", "password": "pw-agent_a-123"})[0])
+        self.assertEqual(200, self._req(ag2_op, base, "/api/auth/login", {"username": "agent_b", "password": "pw-agent_b-123"})[0])
+
+        # Agent with 0 stores sees 0 orders, 0 overview counts/costs, and no root jobs
+        status, ag2_orders = self._req(ag2_op, base, "/api/orders")
+        self.assertEqual(200, status)
+        self.assertEqual(0, ag2_orders["total"])
+        self.assertEqual([], ag2_orders["items"])
+        status, ag2_ov = self._req(ag2_op, base, "/api/overview")
+        self.assertEqual(200, status)
+        self.assertEqual(0, ag2_ov["period"]["orders"])
+        self.assertEqual(0.0, ag2_ov["costSummary"]["totalCost"])
+        self.assertEqual([], ag2_ov["recent"])
+        status, ag2_logs = self._req(ag2_op, base, "/api/logs")
+        self.assertEqual(200, status)
+        self.assertEqual([], ag2_logs["events"])
+        self.assertEqual([], ag2_logs["jobs"])
+
+        # Agent 1 adds own store and creates an order -> sees only own store, never root store
+        with patch.object(shared, "check_store", return_value="示例甲一店"):
+            status, added = self._req(ag1_op, base, "/api/stores/add", {"name": "示例甲一店", "token": self.agent_sid_token, "group": "new"})
+        self.assertEqual(200, status)
+        ag1_sid = added["id"]
+        with closing(shared.db()) as c, c:
+            c.execute(
+                """INSERT INTO wb_orders(store_id,order_id,store_name,created_at,nm_id,article,seller_price,order_amount,cost,is_canceled)
+                   VALUES(?,'agent_a-ord-1','示例甲一店',?,'222','TEST-A-ART','80','75','15',0)""",
+                (ag1_sid, f"{today_str}T11:00:00+08:00"),
+            )
+
+        status, ag1_orders = self._req(ag1_op, base, "/api/orders")
+        self.assertEqual(200, status)
+        self.assertEqual(1, ag1_orders["total"])
+        self.assertEqual(["agent_a-ord-1"], [x["order_id"] for x in ag1_orders["items"]])
+
+        status, ag1_ov = self._req(ag1_op, base, "/api/overview")
+        self.assertEqual(200, status)
+        self.assertEqual(1, ag1_ov["period"]["orders"])
+        self.assertEqual(15.0, ag1_ov["costSummary"]["totalCost"])
+
+        # Agent's sub-account with storeScope="all" is STILL scoped strictly to agent1's tenant!
+        status, _ = self._req(
+            ag1_op,
+            base,
+            "/api/users/save",
+            {
+                "username": "agent_a_all_staff",
+                "displayName": "示例甲运营",
+                "password": "pw-staff-123",
+                "permissions": ["overview", "orders"],
+                "storeScope": "all",
+            },
+        )
+        self.assertEqual(200, status)
+        self.assertEqual(200, self._req(ag1_staff_op, base, "/api/auth/login", {"username": "agent_a_all_staff", "password": "pw-staff-123"})[0])
+        status, st_orders = self._req(ag1_staff_op, base, "/api/orders")
+        self.assertEqual(200, status)
+        self.assertEqual(["agent_a-ord-1"], [x["order_id"] for x in st_orders["items"]])
+
+        # Admin overview aggregates root + all agents AND can switch cleanly to main / individual agents
+        status, admin_all_ov = self._req(admin_op, base, "/api/overview")
+        self.assertEqual(200, status)
+        self.assertEqual(2, admin_all_ov["period"]["orders"])
+        self.assertEqual(35.0, admin_all_ov["costSummary"]["totalCost"])
+        summary_by_id = {x["agentId"]: x for x in admin_all_ov["agentSummary"]}
+        self.assertEqual(1, summary_by_id["main"]["orders"])
+        self.assertEqual(20.0, summary_by_id["main"]["costTotal"])
+        self.assertEqual(1, summary_by_id[str(ag1["id"])]["orders"])
+        self.assertEqual(15.0, summary_by_id[str(ag1["id"])]["costTotal"])
+        self.assertEqual(0, summary_by_id[str(ag2["id"])]["orders"])
+
+        status, admin_main_ov = self._req(admin_op, base, "/api/overview?agentId=main")
+        self.assertEqual(200, status)
+        self.assertEqual(1, admin_main_ov["period"]["orders"])
+        self.assertEqual(20.0, admin_main_ov["costSummary"]["totalCost"])
+
+        status, admin_ag1_ov = self._req(admin_op, base, f"/api/overview?agentId={ag1['id']}")
+        self.assertEqual(200, status)
+        self.assertEqual(1, admin_ag1_ov["period"]["orders"])
+        self.assertEqual(15.0, admin_ag1_ov["costSummary"]["totalCost"])
+
+        status, admin_ag2_ov = self._req(admin_op, base, f"/api/overview?agentId={ag2['id']}")
+        self.assertEqual(200, status)
+        self.assertEqual(0, admin_ag2_ov["period"]["orders"])
+        self.assertEqual(0.0, admin_ag2_ov["costSummary"]["totalCost"])
+
+        # Non-admin cannot switch overview agent scope
+        self.assertEqual(403, self._req(ag1_op, base, "/api/overview?agentId=main")[0])
+        self.assertEqual(403, self._req(ag1_staff_op, base, "/api/overview?agentId=main")[0])
 
 
 if __name__ == "__main__":

@@ -2,11 +2,13 @@
 (() => {
   const { e, btn } = ui;
   const origin = location.origin;
-  const extensionVersion = "1.4.7.3";
+  const extensionVersion = "1.6.1";
   const resultByStore = new Map();
   let launchInProgress = false;
   let queueExpanded = false;
   const stages = [
+    "直传排队中", "等待 WB 商品卡", "等待上传媒体", "核验商品媒体", "核验规格价格", "准备初始化库存", "核验仓库库存",
+    "上架完成", "同货号已跳过", "建卡失败",
     "上架已受理",
     "待核对商品卡",
     "商品卡已确认",
@@ -89,7 +91,7 @@
 
   function pill(stage) {
     const type =
-      stage === "已生效" || stage === "阶段折扣已生效"
+      ["上架完成", "已生效", "阶段折扣已生效"].includes(stage)
         ? "good"
         : stage.includes("失败")
           ? "bad"
@@ -174,26 +176,28 @@
     if (!shop)
       return ui.panel(
         "Excel 上架",
-        '<div class="panel-body"><p>选择负责本批商品的店铺，再用 Chrome 插件导入表格。</p><div class="row-actions">' +
+        '<div class="panel-body"><p>选择目标店铺后，可从 Ozon 选品表或 WB 采集表上架商品。</p><div class="row-actions">' +
           btn("选择店铺", "ls-choose", "store", "primary") +
           btn("安装插件", "ls-install", "", "") +
           "</div></div>",
       );
+    const canList = !shop.sandbox && !shop.readonly && (Number(shop.scopes) & 26) === 26;
     const info = shop.sandbox
-      ? "此店使用沙盒令牌，可查询测试商品卡。上品帮上架入口用于正式店铺。"
-      : !writable(shop)
-        ? "上架联动需要商品与价格折扣的写权限，请核对该店 API 令牌。"
-        : shop.client_id
-          ? "已绑定上品帮店铺 " + shop.client_id + "。导入表格后可核对商品、价格和仓库。"
-          : "首次打开时，在插件内确认与此店对应的上品帮店铺。";
+      ? "直连上架使用正式店铺的 WB API 令牌。"
+      : !canList
+        ? "请在店铺管理中配置可写的 WB 令牌，并开启商品内容、价格折扣和 Marketplace 权限。"
+        : "选择表格来源后，工作台会使用当前店铺的 WB 令牌上架。";
     return ui.panel(
       "Excel 上架",
       '<div class="panel-body"><p>' +
         e(info) +
         '</p><div class="row-actions">' +
-        (!shop.sandbox && writable(shop) ? btn("打开表格上架", "ls-launch", "box", "primary") : "") +
+        (canList
+          ? btn("Ozon 选品上架至 WB", "ls-launch", "box", "", attr("source", "ozon")) +
+            btn("WB 采集上架至 WB", "ls-launch", "box", "primary", attr("source", "wb"))
+          : "") +
         btn("安装与连接", "ls-install", "", "") +
-        "</div></div>",
+        '</div><details><summary>使用说明</summary><ol><li>安装新版插件，选择 WB 采集表或 Ozon 选品表。</li><li>导入 Excel，筛选并核对标题、图片、类目。</li><li>选择当前店铺的 FBS 仓库，核对各规格的库存、人民币基础售价和汇率。</li><li>点击「开始上架」。工作台将自动向 WB 建卡并处理媒体和库存。可在「插件上架记录」查看每个货号的进度。</li></ol></details></div>',
     );
   }
 
@@ -807,7 +811,7 @@
     try {
       const ready = await waitFor("WB_DESK_READY", { type: "WB_DESK_PING" }, 1500);
       if (ready.version !== extensionVersion) {
-        installInfo("已连接插件。请按下方步骤重新加载或下载最新版本 " + extensionVersion + "。");
+        installInfo("已连接插件。请加载兼容版本 " + extensionVersion + "。");
         return;
       }
       ui.close();
@@ -854,7 +858,7 @@
     try {
       const ready = await waitFor("WB_DESK_READY", { type: "WB_DESK_PING" }, 1500);
       if (ready.version !== extensionVersion) {
-        installInfo("已连接旧版插件，请先点击扩展卡片上的「重新加载」（或下载新版），确认版本为 " + extensionVersion + "。");
+        installInfo("此上架方式需要插件 " + extensionVersion + "。请加载相应版本后刷新工作台。");
         return;
       }
       if (String(ui.sid) !== sid) return;
@@ -863,7 +867,7 @@
         throw new Error("当前店铺已切换，请重新打开。");
       const opened = await waitFor(
         "WB_DESK_LISTER_OPENED",
-        { ...launch, type: "WB_DESK_OPEN_LISTER" },
+        { ...launch, type: "WB_DESK_OPEN_LISTER", source: el.dataset.source },
         7000,
       );
       if (!opened.ok) throw new Error(opened.error || "无法打开插件。");

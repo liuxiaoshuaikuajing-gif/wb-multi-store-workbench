@@ -12,7 +12,6 @@
         <strong>WB Desk 数字仲裁助手</strong>
         <small id="connStatus">未连接工作台</small>
       </div>
-      <button id="btnScan" type="button" class="btn ghost">重新识别</button>
     </header>
 
     <details id="cfgPanel" class="card" open>
@@ -20,7 +19,7 @@
       <div class="stack">
         <label>
           工作台地址
-          <input id="baseUrl" type="url" placeholder="http://127.0.0.1:18765" />
+          <input id="baseUrl" type="url" placeholder="https://wb.example.com" />
         </label>
         <label>
           插件连接令牌（在工作台「侵权投诉」生成）
@@ -32,52 +31,35 @@
       </div>
     </details>
 
+    <details class="card">
+      <summary>使用说明</summary>
+      <p>在 WB 数字仲裁案件中核对店铺、案件编号和全部被投诉商品的 WB 编号。在下方一次登记整组商品，工作台将清零该店对应商品的 FBS 库存、移入回收站，回读实际结果后生成核验 PDF。</p>
+      <p>登记后可关闭弹窗。再次选择该店，输入案件编号并点击「查看进度」，或在工作台网页「侵权投诉」查询和下载材料。下载后请在 WB 原案件上传 PDF 并提交回复。</p>
+    </details>
+
     <section class="card">
       <div class="stack">
-        <div class="meta-line">
-          <span>页面识别店铺：</span>
-          <strong id="detectedStore">未在当前页检测到</strong>
-        </div>
         <label>
-          工作台对应店铺
+          WB 案件所属店铺
           <select id="storeId">
             <option value="">请先测试连接加载店铺</option>
           </select>
         </label>
         <label>
           WB 案件编号
-          <input id="caseNo" type="text" placeholder="从数字仲裁页面识别或手动粘贴" />
+          <input id="caseNo" type="text" maxlength="140" placeholder="粘贴数字仲裁案件编号" autocomplete="off" />
         </label>
         <label>
-          涉诉 WB 商品编号（nmId）
-          <input id="nmId" type="text" inputmode="numeric" placeholder="7-11 位数字商品编号" />
+          全部被投诉商品的 WB 编号（最多 100 个）
+          <textarea id="nmIds" rows="3" placeholder="每行一个，也可用逗号或空格分隔" spellcheck="false"></textarea>
         </label>
-        <label>
-          快速套用申诉回复模板
-          <select id="presetSelect">
-            <option value="">选择模板自动填充（中俄双语）</option>
-            <option value="self_remove">已完成涉诉商品下架处理（中俄双语）</option>
-            <option value="lawful_source">合法采购与正规供货说明（中俄双语）</option>
-            <option value="non_infringe">品牌/外观存在明显差异申诉（中俄双语）</option>
-          </select>
-        </label>
-        <label>
-          回复正文（将写入 PDF 并同步至工作台）
-          <textarea id="replyText" rows="6" placeholder="输入或套用中俄双语申诉正文..."></textarea>
-        </label>
+        <p id="scopeSummary" class="notice">请先选择案件所属店铺。</p>
         <div class="row">
-          <button id="btnPdf" type="button" class="btn primary">识别同步并下载 PDF</button>
-          <button id="btnShowWithdraw" type="button" class="btn danger">清零下架涉诉商品</button>
+          <button id="btnSubmit" type="button" class="btn danger" disabled>登记并清零库存、移入回收站</button>
+          <button id="btnCheck" type="button" class="btn ghost" disabled>查看进度</button>
+          <button id="btnPdf" type="button" class="btn primary" hidden>下载核验 PDF</button>
         </div>
-        <div id="withdrawBox" class="danger-box" hidden>
-          <p>将把该商品所有规格在全部 FBS 仓库的库存清零并移入回收站。请再次输入 WB 商品编号确认：</p>
-          <input id="confirmNmId" type="text" inputmode="numeric" placeholder="输入完整的 WB 商品编号" />
-          <div class="row">
-            <button id="btnCancelWithdraw" type="button" class="btn ghost">取消</button>
-            <button id="btnDoWithdraw" type="button" class="btn danger">确认立即清零下架</button>
-          </div>
-        </div>
-        <div id="notice" class="notice" hidden></div>
+        <div id="notice" class="notice" role="status" hidden></div>
       </div>
     </section>
 

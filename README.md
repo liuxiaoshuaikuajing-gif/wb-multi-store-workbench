@@ -5,23 +5,25 @@
 ## 主要功能模块
 
 - **多店铺与权限管理（`auth.py` / `shared.py`）**
-  - 支持同时接入多个 WB 正式店铺与沙盒账户，自动解析 JWT 权限范围与有效期；
+  - 支持接入中国内地（CN）和中国香港（HK）注册的 WB 跨境店铺及沙盒账户，自动解析 JWT 权限范围与有效期；
   - 支持总管理员、代理/分组管理员及子账户细粒度功能权限与店铺范围隔离，全量审计操作日志；
   - 凭据本地加密保存（Windows DPAPI / 跨平台 HMAC + 流加密主密钥）。
-- **FBS 订单同步与飞书采购协同（`orders_sync.py` / `orders_feishu.py`）**
+- **运营总览与店铺余额（`app.py` / `wb_finance.py`）**
+  - 按店铺和代理权限汇总订单与采购成本。具备 WB 财务权限的正式店铺可查看余额、可提现金额及与昨日快照的差额。
+- **FBS 订单同步与飞书采购协同（`orders_sync.py` / `orders_feishu.py` / `feishu_order_sort.py`）**
   - 自动拉取多店铺 FBS 订单、订单状态、卖家仓库、核准折后售价与商品主图；
   - 一键/定时导出到飞书电子表格（支持新老店铺分组表与按月分表），定时回读采购成本并按成本占比阈值高亮预警；
-  - 自动记录货号对应的供应链采购链接与规格，方便复购查询。
+  - 支持定时查漏并按下单时间整理整行，保留采购人员填写的列。每日成本拉取可单独设置。
 - **在售商品目录与每日分步卖家折扣（`wb_catalog.py` / `discount_daily.py` / `price_review.py`）**
-  - 统一浏览、搜索和筛选各店铺在售商品与库存；
+  - 在后台同步商品目录、价格与库存，缓存商品主图和缩略图。兼容自备上架插件的服务端队列可核验商品卡、媒体、价格和库存；
   - 按店铺与卖家货号前缀配置每日定时分步折扣（0–24% 先调至 25% 再调至 49%，25–48% 直达 49%），自动跟踪回执与 WB 价格审查状态。
 - **平台促销日历（`wb_promotions.py`）**
   - 同步 WB 促销活动日历与符合条件的商品列表，辅助核价与管理活动参与。
 - **客服评价与提问自动回复（`wb_ops.py` / `customer_schedule.py`）**
   - 按店铺维护俄语回复模板，支持提问关键词匹配与评价星级/内容规则，支持定时扫描自动回复与人工兜底处理。
-- **侵权投诉与数字仲裁助手（`wb_pdf.py` / `arbitration-extension/`）**
-  - 在工作台登记仲裁案件、生成可检索的中俄双语 A4 申诉 PDF，以及一键执行涉诉商品全 FBS 仓清零并移入回收站；
-  - 配套自研浏览器插件 `arbitration-extension/`，在 WB 卖家后台数字仲裁页面一键捕获店铺名、案件号与 WB 商品编号并回传工作台。
+- **侵权投诉与数字仲裁助手（`rights_auto.py` / `wb_pdf.py` / `arbitration-extension/`）**
+  - 在工作台或插件中选择店铺，手动录入案件号和涉诉商品编号。提交会清零这些商品的 FBS 库存并移入回收站，请先核对店铺与商品。
+  - 可查询处理进度、下载核验 PDF 并自行上传至 WB 原案件。已获授权的案件服务商可按店铺另行接入。
 
 ## 目录结构
 
@@ -32,11 +34,18 @@
 ├── shared.py                  # SQLite 存储、凭据加密与 WB 通用请求封装
 ├── orders_sync.py             # FBS 订单拉取、价格核准与本地缓存
 ├── orders_feishu.py           # 飞书表格导出、主图转码与采购成本回读
+├── feishu_order_sort.py       # 飞书采购表行排序和移动结果核对
+├── wb_finance.py              # 店铺余额与每日快照
 ├── wb_catalog.py              # 多店铺在线商品目录与仓库查询
+├── catalog_cache.py           # 在售商品本地缓存
+├── catalog_sync.py            # 商品目录后台同步与断点续传
+├── image_cache.py             # 主图与缩略图缓存
+├── direct_listing.py          # 自备上架插件的服务端任务队列
 ├── discount_daily.py          # 每日分步卖家折扣调度与核验
 ├── price_review.py            # WB 价格审查（隔离）跟踪
 ├── wb_promotions.py           # 平台促销活动日历与商品管理
 ├── wb_ops.py                  # 客服评价/提问、侵权案件与商品下架处置
+├── rights_auto.py             # 仲裁案件队列、处理进度与授权渠道回执
 ├── wb_pdf.py                  # 中俄双语 A4 PDF 生成（原生 TrueType 嵌入）
 ├── customer_schedule.py       # 评价/提问定时自动回复调度
 ├── workflow.py                # 后台任务调度与插件会话桥接
@@ -97,6 +106,7 @@ python3 -B app.py
 | `WB_WORKBENCH_DATA` | `./.workbench-data` | SQLite 数据库与运行时文件目录 |
 | `WB_WORKBENCH_NO_IMPORT` | `0` | 设为 `1` 跳过首次启动初始化标记逻辑（常用于测试） |
 | `WB_DEFAULT_FEISHU_URL` | 空 | 默认飞书电子表格 / 知识库 URL（未在 Web 设置页覆写时生效） |
+| `WB_CLAIMS_PROVIDER_KEYS` | 未配置 | 可选的[仲裁渠道配置](arbitration-extension/README.md)，仅在对接授权服务商时设置。手动登记无需配置。 |
 | `WB_PDF_FONT` | 空 | 中俄双语 PDF 嵌入字体路径（`.ttf` 单字体文件） |
 
 ## 部署指引
@@ -132,6 +142,12 @@ python3 -B app.py
 
 ```bash
 python -B -m unittest discover -v
+```
+
+缩略图转码测试需要安装 Pillow 或 OpenCV 与 NumPy。另可使用 Node.js 运行仲裁插件的模拟测试。
+
+```bash
+node --test arbitration-extension/tests/popup.cjs
 ```
 
 ## 安全与免责声明

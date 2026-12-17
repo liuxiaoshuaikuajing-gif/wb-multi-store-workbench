@@ -14,6 +14,8 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import closing, contextmanager
+from email.utils import parsedate_to_datetime
+from math import ceil
 from pathlib import Path
 
 
@@ -31,17 +33,21 @@ DEFAULT_CONFIG = {
     "daily_time": "09:00",
     "cost_interval": "30",
     "schedule_enabled": "0",
+    "cost_daily_time": "22:00",
+    "cost_schedule_enabled": "0",
 }
 STORE_GROUPS = ("new", "old")
 TOKEN_RE = re.compile(r"eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
-CATEGORIES = {"content": 1, "analytics": 2, "prices": 3, "marketplace": 4, "feedback": 7}
+CATEGORIES = {"content": 1, "analytics": 2, "prices": 3, "marketplace": 4, "feedback": 7, "finance": 13}
 
 
 class WBError(ValueError):
-    def __init__(self, message, status=0, retry_after=0):
+    def __init__(self, message, status=0, retry_after=0, business=False, wb_errors=()):
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
+        self.business = business
+        self.wb_errors = wb_errors
 
 
 def db():
@@ -274,6 +280,8 @@ def token_meta(token):
 
 
 def save_store(name, token, checked=False, *, reconnect=True, store_group=None, owner_agent_id=None):
+    from orders_feishu import WRITE_LOCK
+
     token = token.strip()
     m = token_meta(token)
     if m["expires"] <= time.time():
@@ -282,7 +290,8 @@ def save_store(name, token, checked=False, *, reconnect=True, store_group=None, 
         raise ValueError("店铺分组无效，请选择新店铺或老店铺。")
     insert_group = store_group or "new"
     agent_val = None if owner_agent_id is None else int(owner_agent_id)
-    with closing(db()) as c, c:
+    with WRITE_LOCK, closing(db()) as c, c:
+        c.execute("BEGIN IMMEDIATE")
         existing = c.execute(
             "SELECT removed_at, owner_agent_id FROM stores WHERE id=?", (m["id"],)
         ).fetchone()
@@ -317,9 +326,11 @@ def save_store(name, token, checked=False, *, reconnect=True, store_group=None, 
 
 
 def set_store_group(store_id, group):
+    from orders_feishu import WRITE_LOCK
+
     if group not in STORE_GROUPS:
         raise ValueError("店铺分组无效，请选择新店铺或老店铺。")
-    with closing(db()) as c, c:
+    with WRITE_LOCK, closing(db()) as c, c:
         changed = c.execute(
             "UPDATE stores SET store_group=? WHERE id=? AND removed_at IS NULL",
             (group, store_id),
@@ -444,12 +455,13 @@ def wb(store, area, path, method="GET", body=None):
         "marketplace": "marketplace-api",
         "feedback": "feedbacks-api",
         "analytics": "seller-analytics-api",
+        "finance": "finance-api",
         "common": "common-api",
     }
     if not path.startswith("/") or path.startswith("//") or area not in hosts:
         raise ValueError("未知 WB 接口。")
-    if store["sandbox"] and area in ("analytics", "common", "calendar"):
-        raise WBError("WB 沙盒未提供该类报表、通用或促销日历接口。")
+    if store["sandbox"] and area in ("analytics", "common", "calendar", "finance"):
+        raise WBError("WB 沙盒未提供该类报表、财务、通用或促销日历接口。")
     # Adding a token verifies it before it has a saved connection. All saved snapshots
     # carry a version so a queued worker cannot reuse credentials after removal or replacement.
     if "connection_version" in store:
@@ -472,21 +484,49 @@ def wb(store, area, path, method="GET", body=None):
             raw = res.read(32 * 1024 * 1024)
         d = json.loads(raw) if raw else {}
         if isinstance(d, dict) and d.get("error") is True:
-            raise WBError(str(d.get("errorText") or d.get("message") or "WB 返回业务错误。"))
+            raise WBError(str(d.get("errorText") or d.get("message") or "WB 返回业务错误。"), business=True)
         return d
     except urllib.error.HTTPError as ex:
+        stock_errors = []
         try:
-            err = json.loads(ex.read(8192))
-            detail = (
-                err.get("detail") or err.get("errorText") or err.get("message") or err.get("title") or ""
-            )
-        except (ValueError, AttributeError):
+            err = json.loads(ex.read(131072 if area == "marketplace" and method == "PUT" else 8192))
             detail = ""
-        delay = ex.headers.get("Retry-After") or ex.headers.get("X-Ratelimit-Retry") or "0"
+            if isinstance(err, dict):
+                detail = err.get("detail") or err.get("errorText") or err.get("message") or err.get("title") or ""
+            if method == "PUT" and area == "marketplace" and re.fullmatch(r"/api/v3/stocks/[0-9]+", path):
+                entries = err if isinstance(err, list) else [err]
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        stock_errors.clear()
+                        break
+                    data = entry.get("data")
+                    ids = ()
+                    if isinstance(data, list) and 0 < len(data) <= 1000 and all(
+                        isinstance(v, dict) and type(v.get("chrtId")) is int and v["chrtId"] > 0 for v in data
+                    ):
+                        ids = tuple(v["chrtId"] for v in data)
+                    code = str(entry.get("code") or "")[:100]
+                    message = short_error(entry.get("message") or "")[:240]
+                    stock_errors.append({"code":code, "message":message, "chrtIds":ids})
+                if not detail:
+                    detail = " / ".join(x["code"]+" "+x["message"] for x in stock_errors)
+        except (ValueError, TypeError):
+            detail = ""
+        delays = [0]
+        for header in ("X-Ratelimit-Retry", "Retry-After"):
+            value = str(ex.headers.get(header) or "").strip()
+            if value.isascii() and value.isdigit():
+                delays.append(int(value))
+            elif value and header == "Retry-After":
+                try:
+                    delays.append(ceil(parsedate_to_datetime(value).timestamp() - time.time()))
+                except (TypeError, ValueError, OverflowError):
+                    pass
         raise WBError(
             "WB %s · HTTP %s %s" % (area, ex.code, short_error(detail)),
             ex.code,
-            int(delay) if delay.isdigit() else 0,
+            max(delays),
+            wb_errors=tuple(stock_errors),
         ) from None
     except (urllib.error.URLError, TimeoutError, OSError):
         raise WBError("连接 WB 超时或网络不可用，请稍后重试。") from None
@@ -497,8 +537,10 @@ def check_store(s):
         wb(s, "content", "/ping")
         return "WB 测试沙盒"
     response = wb(s, "common", "/api/v1/seller-info")
-    if response.get("country") and str(response["country"]).lower() != "cn":
-        raise ValueError("当前工作台使用 WB 中国站，请接入中国跨境店铺。")
+    region = str(response.get("country") or "").strip().upper()
+    if region and region not in ("CN", "HK"):
+        reported = "（{}）".format(region) if re.fullmatch(r"[A-Z]{2,3}", region) else ""
+        raise ValueError("WB 返回的店铺注册地区{}暂不支持。工作台支持中国内地和中国香港的跨境店铺。".format(reported))
     return response.get("tradeMark") or response.get("name") or "WB 店铺"
 
 

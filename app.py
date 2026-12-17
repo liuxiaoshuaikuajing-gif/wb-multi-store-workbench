@@ -10,10 +10,8 @@ import time
 import zipfile
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
-from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
-from urllib.request import Request
+from urllib.parse import parse_qs, quote, urlsplit
 
 import orders_sync
 import auth
@@ -22,6 +20,11 @@ import discount_daily
 import history
 import shared
 import wb_catalog
+import catalog_cache
+import catalog_sync
+import rights_auto
+import image_cache
+import wb_finance
 import wb_ops
 import wb_promotions
 import workflow
@@ -59,7 +62,7 @@ def _resolve_user(user):
 
 
 def _allowed_store_ids(user):
-    if user.get("role") == "admin" or user.get("storeScope") == "all":
+    if user.get("role") == "admin":
         return None
     return [s["id"] for s in auth.visible_stores(user, shared.stores())]
 
@@ -132,19 +135,332 @@ def _empty_status_buckets():
     }
 
 
-def overview(sid, days=30, user=None, start_date="", end_date="", store_ids=None):
+def _overview_cost_summary(c, where, args, begin, end, today_iso, threshold, tenant_id=None):
+    by_day = {}
+    by_store = {}
+    total_cost = 0.0
+    total_filled = 0
+    total_pending = 0
+    total_invalid = 0
+    total_warn = 0
+    total_orders = 0
+    ratio_cost_sum = 0.0
+    ratio_sales_sum = 0.0
+    for r in c.execute(
+        """SELECT substr(created_at,1,10) day, store_id, store_name, cost, cost_invalid, seller_price, order_amount
+           FROM wb_orders
+           WHERE """
+        + where
+        + " AND is_canceled=0 AND substr(created_at,1,10)>=? AND substr(created_at,1,10)<=?",
+        args + [begin, end],
+    ):
+        day = r["day"] or ""
+        sid = r["store_id"]
+        sname = r["store_name"]
+        cost_val = None
+        invalid = bool(r["cost_invalid"])
+        if not invalid and r["cost"] not in (None, ""):
+            try:
+                cost_val = float(r["cost"])
+            except (TypeError, ValueError):
+                cost_val = None
+        sp_val = None
+        if r["seller_price"] not in (None, ""):
+            try:
+                cand = float(r["seller_price"])
+                if cand > 0:
+                    sp_val = cand
+            except (TypeError, ValueError):
+                sp_val = None
+        is_warn = int(not invalid and orders_sync.cost_state(r["cost"], r["seller_price"], threshold)["warning"] == "预警")
+        d_ent = by_day.setdefault(
+            day,
+            {"day": day, "orders": 0, "filled": 0, "pending": 0, "invalid": 0, "cost": 0.0, "coveredCost": 0.0, "coveredSales": 0.0, "warnings": 0},
+        )
+        s_ent = by_store.setdefault(
+            sid,
+            {"storeId": sid, "storeName": sname, "orders": 0, "filled": 0, "pending": 0, "cost": 0.0, "todayCost": 0.0, "coveredCost": 0.0, "coveredSales": 0.0, "warnings": 0},
+        )
+        total_orders += 1
+        d_ent["orders"] += 1
+        s_ent["orders"] += 1
+        if cost_val is not None:
+            total_filled += 1
+            total_cost += cost_val
+            d_ent["filled"] += 1
+            d_ent["cost"] += cost_val
+            s_ent["filled"] += 1
+            s_ent["cost"] += cost_val
+            if day == today_iso:
+                s_ent["todayCost"] += cost_val
+            if sp_val is not None:
+                ratio_cost_sum += cost_val
+                ratio_sales_sum += sp_val
+                d_ent["coveredCost"] += cost_val
+                d_ent["coveredSales"] += sp_val
+                s_ent["coveredCost"] += cost_val
+                s_ent["coveredSales"] += sp_val
+        elif invalid:
+            total_invalid += 1
+            d_ent["invalid"] += 1
+        else:
+            total_pending += 1
+            d_ent["pending"] += 1
+            s_ent["pending"] += 1
+        if is_warn:
+            total_warn += 1
+            d_ent["warnings"] += 1
+            s_ent["warnings"] += 1
+
+    if begin <= today_iso <= end:
+        t_row = by_day.get(today_iso) or {}
+        today_cost = round(float(t_row.get("cost") or 0.0), 2)
+        today_filled = int(t_row.get("filled") or 0)
+        today_orders = int(t_row.get("orders") or 0)
+    else:
+        row_t = c.execute(
+            """SELECT COUNT(*) orders,
+                      SUM(CASE WHEN cost IS NOT NULL AND cost<>'' AND cost_invalid=0 THEN 1 ELSE 0 END) filled,
+                      COALESCE(SUM(CASE WHEN cost IS NOT NULL AND cost<>'' AND cost_invalid=0 THEN CAST(cost AS REAL) ELSE 0 END), 0) cost
+               FROM wb_orders
+               WHERE """
+            + where
+            + " AND is_canceled=0 AND substr(created_at,1,10)=?",
+            args + [today_iso],
+        ).fetchone()
+        today_orders = int((row_t and row_t["orders"]) or 0)
+        today_filled = int((row_t and row_t["filled"]) or 0)
+        today_cost = round(float((row_t and row_t["cost"]) or 0.0), 2)
+        for r_s in c.execute(
+            """SELECT store_id, store_name,
+                      COALESCE(SUM(CASE WHEN cost IS NOT NULL AND cost<>'' AND cost_invalid=0 THEN CAST(cost AS REAL) ELSE 0 END), 0) cost
+               FROM wb_orders
+               WHERE """
+            + where
+            + " AND is_canceled=0 AND substr(created_at,1,10)=? GROUP BY store_id",
+            args + [today_iso],
+        ):
+            ent = by_store.get(r_s["store_id"])
+            if ent:
+                ent["todayCost"] = float(r_s["cost"] or 0.0)
+
+    day_rows = []
+    for day_key in sorted(by_day.keys(), reverse=True):
+        d_ent = by_day[day_key]
+        day_rows.append(
+            {
+                "day": day_key,
+                "orders": d_ent["orders"],
+                "filled": d_ent["filled"],
+                "pending": d_ent["pending"],
+                "invalid": d_ent["invalid"],
+                "cost": round(d_ent["cost"], 2),
+                "coveredSales": round(d_ent["coveredSales"], 2),
+                "costRatio": round(d_ent["coveredCost"] * 100 / d_ent["coveredSales"], 1) if d_ent["coveredSales"] > 0 else None,
+                "warnings": d_ent["warnings"],
+            }
+        )
+    store_rows = []
+    for s_ent in sorted(by_store.values(), key=lambda x: (-x["cost"], -x["orders"], x["storeName"].lower())):
+        store_rows.append(
+            {
+                "storeId": s_ent["storeId"],
+                "storeName": s_ent["storeName"],
+                "orders": s_ent["orders"],
+                "filled": s_ent["filled"],
+                "pending": s_ent["pending"],
+                "cost": round(s_ent["cost"], 2),
+                "todayCost": round(s_ent["todayCost"], 2),
+                "coveredSales": round(s_ent["coveredSales"], 2),
+                "costRatio": round(s_ent["coveredCost"] * 100 / s_ent["coveredSales"], 1) if s_ent["coveredSales"] > 0 else None,
+                "warnings": s_ent["warnings"],
+            }
+        )
+    sync_ts = int(shared.setting("last_cost_sync_at", "0", agent_id=tenant_id) or 0) or int(
+        shared.setting("last_cost_check", "0", agent_id=tenant_id) or 0
+    )
+    return {
+        "totalCost": round(total_cost, 2),
+        "todayCost": today_cost,
+        "todayFilled": today_filled,
+        "todayOrders": today_orders,
+        "filledCount": total_filled,
+        "pendingCount": total_pending,
+        "invalidCount": total_invalid,
+        "warningCount": total_warn,
+        "orderCount": total_orders,
+        "coveredSales": round(ratio_sales_sum, 2),
+        "costRatio": round(ratio_cost_sum * 100 / ratio_sales_sum, 1) if ratio_sales_sum > 0 else None,
+        "lastCostSync": sync_ts or None,
+        "lastCostDetail": shared.setting("last_cost_sync_detail", agent_id=tenant_id),
+        "byDay": day_rows,
+        "byStore": store_rows,
+    }
+
+
+def _agent_store_ids(agent_id):
+    clean = str(agent_id or "").strip()
+    if not clean or clean == "all":
+        return None
+    with closing(shared.db()) as c:
+        if clean == "main":
+            return [
+                r["id"]
+                for r in c.execute(
+                    "SELECT id FROM stores WHERE sandbox=0 AND removed_at IS NULL AND owner_agent_id IS NULL"
+                )
+            ]
+        if clean.isdigit():
+            return [
+                r["id"]
+                for r in c.execute(
+                    "SELECT id FROM stores WHERE sandbox=0 AND removed_at IS NULL AND owner_agent_id=?",
+                    (int(clean),),
+                )
+            ]
+    raise ValueError("代理筛选参数无效。")
+
+
+def _overview_agent_summary(c, begin, end, today_iso, all_bal_stores):
+    has_users = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'").fetchone()
+    if not has_users:
+        return []
+    agents = [
+        dict(r)
+        for r in c.execute("SELECT id, username, display_name, enabled FROM users WHERE role='agent' ORDER BY id ASC")
+    ]
+    if not agents:
+        return []
+    store_rows = c.execute(
+        "SELECT id, owner_agent_id FROM stores WHERE sandbox=0 AND removed_at IS NULL"
+    ).fetchall()
+    store_owner = {r["id"]: (0 if r["owner_agent_id"] is None else int(r["owner_agent_id"])) for r in store_rows}
+    store_counts = {}
+    for owner_key in store_owner.values():
+        store_counts[owner_key] = store_counts.get(owner_key, 0) + 1
+
+    ord_stats = {}
+    for r in c.execute(
+        """SELECT COALESCE(s.owner_agent_id, 0) owner_key,
+                  COUNT(*) orders,
+                  COUNT(o.seller_price) priced,
+                  COALESCE(SUM(CAST(o.seller_price AS REAL)), 0) sales,
+                  SUM(CASE WHEN o.cost IS NOT NULL AND o.cost<>'' AND o.cost_invalid=0 THEN 1 ELSE 0 END) cost_filled,
+                  COALESCE(SUM(CASE WHEN o.cost IS NOT NULL AND o.cost<>'' AND o.cost_invalid=0 THEN CAST(o.cost AS REAL) ELSE 0 END), 0) cost_sum,
+                  SUM(CASE WHEN substr(o.created_at,1,10)=? THEN 1 ELSE 0 END) today_orders
+           FROM wb_orders o
+           JOIN stores s ON s.id=o.store_id
+           WHERE s.sandbox=0 AND s.removed_at IS NULL AND o.is_canceled=0
+             AND substr(o.created_at,1,10)>=? AND substr(o.created_at,1,10)<=?
+           GROUP BY owner_key""",
+        (today_iso, begin, end),
+    ):
+        ord_stats[int(r["owner_key"])] = dict(r)
+
+    if not (begin <= today_iso <= end):
+        for r in c.execute(
+            """SELECT COALESCE(s.owner_agent_id, 0) owner_key, COUNT(*) today_orders
+               FROM wb_orders o
+               JOIN stores s ON s.id=o.store_id
+               WHERE s.sandbox=0 AND s.removed_at IS NULL AND o.is_canceled=0
+                 AND substr(o.created_at,1,10)=?
+               GROUP BY owner_key""",
+            (today_iso,),
+        ):
+            ent = ord_stats.setdefault(int(r["owner_key"]), {})
+            ent["today_orders"] = int(r["today_orders"] or 0)
+
+    bal_stats = {}
+    for item in all_bal_stores or []:
+        ok = store_owner.get(item["storeId"])
+        if ok is None:
+            continue
+        ent = bal_stats.setdefault(
+            ok, {"current": 0.0, "withdraw": 0.0, "delta": 0.0, "hasDelta": False}
+        )
+        if item.get("current") is not None:
+            ent["current"] += float(item["current"])
+            ent["withdraw"] += float(item.get("forWithdraw") or 0.0)
+        if item.get("delta") is not None:
+            ent["delta"] += float(item["delta"])
+            ent["hasDelta"] = True
+
+    def _build(key, agent_id_str, label, username="", enabled=True):
+        o = ord_stats.get(key) or {}
+        b = bal_stats.get(key) or {}
+        return {
+            "agentId": agent_id_str,
+            "label": label,
+            "username": username,
+            "enabled": bool(enabled),
+            "storeCount": int(store_counts.get(key, 0)),
+            "orders": int(o.get("orders") or 0),
+            "todayOrders": int(o.get("today_orders") or 0),
+            "priced": int(o.get("priced") or 0),
+            "sales": round(float(o.get("sales") or 0.0), 2),
+            "costTotal": round(float(o.get("cost_sum") or 0.0), 2),
+            "costFilled": int(o.get("cost_filled") or 0),
+            "balanceCurrent": round(float(b.get("current") or 0.0), 2),
+            "forWithdraw": round(float(b.get("withdraw") or 0.0), 2),
+            "balanceDelta": round(float(b["delta"]), 2) if b.get("hasDelta") else None,
+        }
+
+    out = [_build(0, "main", "主工作台（自己）")]
+    agent_rows = [
+        _build(int(a["id"]), str(a["id"]), "代理 · " + (a["display_name"] or a["username"]), a["username"], a["enabled"])
+        for a in agents
+    ]
+    agent_rows.sort(key=lambda x: (-x["orders"], -x["storeCount"], x["label"]))
+    out.extend(agent_rows)
+    return out
+
+
+def overview(
+    sid,
+    days=30,
+    user=None,
+    start_date="",
+    end_date="",
+    store_ids=None,
+    cost_start_date="",
+    cost_end_date="",
+    agent_id="",
+):
     clean_multi = [str(x).strip() for x in (store_ids or []) if str(x).strip()]
-    where, args = selected(sid, user, store_ids=clean_multi)
-    allowed = None if user is None else _allowed_store_ids(user)
-    if clean_multi:
-        allowed = clean_multi
-    elif sid:
-        allowed = [sid]
+    clean_agent = str(agent_id or "").strip()
+    if clean_agent and clean_agent != "all" and user is not None and user.get("role") != "admin":
+        raise PermissionError("仅总账户可按主体筛选运营总览数据。")
+    agent_store_ids = None
+    if clean_agent and clean_agent != "all" and not sid:
+        agent_store_ids = _agent_store_ids(clean_agent)
+
+    if agent_store_ids is not None:
+        effective_ids = [x for x in clean_multi if x in set(agent_store_ids)] if clean_multi else list(agent_store_ids)
+        if not effective_ids:
+            where, args, allowed = "0", [], []
+        else:
+            where, args = selected(sid, user, store_ids=effective_ids)
+            allowed = effective_ids
+    else:
+        effective_ids = None
+        where, args = selected(sid, user, store_ids=clean_multi)
+        allowed = None if user is None else _allowed_store_ids(user)
+        if clean_multi:
+            allowed = clean_multi
+        elif sid:
+            allowed = [sid]
     today = datetime.now(workflow.CN).date()
     start_d, end_d = _parse_overview_dates(days, start_date, end_date)
     begin = start_d.isoformat()
     end = end_d.isoformat()
     span_days = (end_d - start_d).days + 1
+    cost_custom = bool(str(cost_start_date or "").strip() or str(cost_end_date or "").strip())
+    if cost_custom:
+        c_start_d, c_end_d = _parse_overview_dates(days, cost_start_date, cost_end_date)
+        c_begin, c_end = c_start_d.isoformat(), c_end_d.isoformat()
+        c_span = (c_end_d - c_start_d).days + 1
+    else:
+        c_begin, c_end, c_span = begin, end, span_days
     with closing(shared.db()) as c:
         points = {
             r[0]: dict(r)
@@ -251,6 +567,16 @@ def overview(sid, days=30, user=None, start_date="", end_date="", store_ids=None
                 args + [begin, end],
             )
         ]
+        tid_ov = auth.tenant_id(user) if user else None
+        cost_summary = _overview_cost_summary(
+            c, where, args, c_begin, c_end, today.isoformat(), threshold, tenant_id=tid_ov
+        )
+        cost_summary["dateRange"] = {
+            "startDate": c_begin,
+            "endDate": c_end,
+            "days": c_span,
+            "custom": cost_custom,
+        }
     trend = []
     for i in range(span_days):
         day = (start_d + timedelta(days=i)).isoformat()
@@ -258,6 +584,18 @@ def overview(sid, days=30, user=None, start_date="", end_date="", store_ids=None
     period_orders = sum(p["orders"] for p in trend)
     period_sales = round(sum(float(p["sales"] or 0) for p in trend), 2)
     period_priced = sum(p["priced"] for p in trend)
+    bal_scope = [sid] if sid else (effective_ids if effective_ids is not None else (clean_multi or None))
+    bal_allowed = effective_ids if effective_ids is not None else (None if user is None else _allowed_store_ids(user))
+    balance_summary = wb_finance.summary(bal_scope, allowed_ids=bal_allowed, today_date=today)
+    agent_summary = None
+    if (user is None or user.get("role") == "admin") and not sid:
+        all_bal_stores = (
+            balance_summary["stores"]
+            if (bal_scope is None and bal_allowed is None)
+            else wb_finance.summary(today_date=today)["stores"]
+        )
+        with closing(shared.db()) as c:
+            agent_summary = _overview_agent_summary(c, begin, end, today.isoformat(), all_bal_stores)
     return {
         "trend": trend,
         "dateRange": {"startDate": begin, "endDate": end, "days": span_days},
@@ -268,6 +606,9 @@ def overview(sid, days=30, user=None, start_date="", end_date="", store_ids=None
             "sales": round(float(today_row["sales"] or 0), 2),
             "priced": int(today_row["priced"] or 0),
         },
+        "balanceSummary": balance_summary,
+        "costSummary": cost_summary,
+        "agentSummary": agent_summary,
         "statusSummary": {
             "totalCount": total_status_count,
             "totalAmount": round(total_status_amount, 2),
@@ -303,6 +644,8 @@ def config(user=None):
             "daily_time",
             "cost_interval",
             "schedule_enabled",
+            "cost_daily_time",
+            "cost_schedule_enabled",
         )
     }
     conf.update(workflow.purchase_status(agent_id=tid))
@@ -419,48 +762,30 @@ def public_store(s):
     }
 
 
-@lru_cache(maxsize=64)
-def load_thumbnail(url):
-    from orders_feishu import _get_bytes, _safe_cdn
-
-    _safe_cdn(url)
-    raw = _get_bytes(Request(url, headers={"Accept": "image/*", "User-Agent": "WB-Desk/1"}), 2 * 1024 * 1024)
-    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
-        return raw, "image/webp"
-    for signature, mime in (
-        (b"\xff\xd8\xff", "image/jpeg"),
-        (b"\x89PNG\r\n\x1a\n", "image/png"),
-        (b"GIF8", "image/gif"),
-    ):
-        if raw.startswith(signature):
-            return raw, mime
-    raise ValueError("商品主图格式无法显示。")
-
-
-def order_thumbnail(store_id, order_id, user=None):
+def order_thumbnail(store_id, order_id, user=None, size="full"):
     user = _resolve_user(user)
     auth.require_feature(user, "orders", "overview")
     _require_store_access(user, store_id)
     with closing(shared.db()) as conn:
         row = conn.execute(
-            """SELECT o.image_url FROM wb_orders o JOIN stores s ON s.id=o.store_id
+            """SELECT o.image_url,o.nm_id FROM wb_orders o JOIN stores s ON s.id=o.store_id
                WHERE o.store_id=? AND o.order_id=? AND s.removed_at IS NULL""",
             (store_id, order_id),
         ).fetchone()
-    if not row or not row[0]:
+    if not row:
         raise ValueError("该订单尚无主图。")
-    return load_thumbnail(row[0])
+    return image_cache.load(image_cache.card_photo(store_id, row[1]), row[0], size)
 
 
-def product_thumbnail(store_id, nm_id, user=None):
+def product_thumbnail(store_id, nm_id, user=None, size="full"):
     user = _resolve_user(user)
     auth.require_feature(user, "products", "messages", "rights", "listings", "orders")
     _require_store_access(user, store_id)
     s = shared.store(store_id)
-    url = wb_ops.product_image_url(s, nm_id)
-    if not url:
-        raise ValueError("该商品暂无主图。")
-    return load_thumbnail(url)
+    nm = wb_ops._number(nm_id, "商品编号")
+    photo = image_cache.card_photo(store_id, nm)
+    url = "" if any(photo.values()) else wb_ops.product_image_url(s, nm)
+    return image_cache.load(photo, url, size)
 
 
 def _match_arbitration_store(user, store_id="", store_name=""):
@@ -476,18 +801,10 @@ def _match_arbitration_store(user, store_id="", store_name=""):
     name = str(store_name or "").strip()
     if not name:
         raise ValueError("请指定或识别目标店铺。")
-    exact = next((s for s in visible if s["name"] == name), None)
-    if not exact:
-        low = name.lower()
-        exact = next((s for s in visible if s["name"].lower() == low), None)
-    if not exact:
-        low = name.lower()
-        candidates = [s for s in visible if s["name"].lower() in low or low in s["name"].lower()]
-        if len(candidates) == 1:
-            exact = candidates[0]
-    if not exact:
-        raise ValueError("未匹配到工作台店铺「%s」，请在插件下拉框中手动选择。" % name[:60])
-    return shared.store(exact["id"])
+    exact = [s for s in visible if s["name"].casefold() == name.casefold()]
+    if len(exact)!=1:
+        raise ValueError("店铺名称不唯一或未精确匹配，请在下拉框中选择对应的店铺编号。")
+    return shared.store(exact[0]["id"])
 
 
 def get_api(path, q, user=None):
@@ -501,6 +818,16 @@ def get_api(path, q, user=None):
 
 def _get_api_inner(path, q, sid, user):
     allowed = _allowed_store_ids(user)
+    if path == "rights/manual":
+        auth.require_feature(user, "rights")
+        _require_store_access(user, sid)
+        return rights_auto.get_manual(shared.store(sid), q.get("claimId"))
+    if path == "rights/automation":
+        auth.require_feature(user, "rights")
+        stores = [s for s in auth.visible_stores(user,shared.stores()) if not s["sandbox"] and (not sid or sid==s["id"])]
+        if sid:
+            _require_store_access(user,sid)
+        return rights_auto.dashboard(stores)
     if path == "init":
         branding = auth.resolve_branding(user, host=q.get("_host", ""), brand_slug=q.get("brand", ""))
         res = {
@@ -552,6 +879,9 @@ def _get_api_inner(path, q, sid, user):
             start_date=q.get("startDate", ""),
             end_date=q.get("endDate", ""),
             store_ids=raw_stores,
+            cost_start_date=q.get("costStartDate", ""),
+            cost_end_date=q.get("costEndDate", ""),
+            agent_id=q.get("agentId", ""),
         )
     if path == "settings":
         auth.require_feature(user, "settings")
@@ -619,16 +949,27 @@ def _get_api_inner(path, q, sid, user):
             if allowed is not None:
                 aset = set(allowed)
                 issues = [i for i in issues if i["store_id"] in aset]
+            if user.get("role") == "admin":
+                jobs_rows = c.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT 30")
+            elif auth.tenant_id(user) is None:
+                jobs_rows = c.execute("SELECT * FROM jobs WHERE agent_id IS NULL ORDER BY id DESC LIMIT 30")
+            else:
+                jobs_rows = c.execute(
+                    "SELECT * FROM jobs WHERE agent_id=? ORDER BY id DESC LIMIT 30", (int(auth.tenant_id(user)),)
+                )
             return {
                 "events": events,
-                "jobs": [dict(r) for r in c.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT 30")],
+                "jobs": [dict(r) for r in jobs_rows],
                 "issues": issues,
             }
     if path == "job":
         with closing(shared.db()) as c:
             row = c.execute("SELECT * FROM jobs WHERE id=?", (int(q["id"]),)).fetchone()
             if row:
-                return dict(row)
+                d = dict(row)
+                if user.get("role") != "admin" and d.get("agent_id") != auth.tenant_id(user):
+                    raise PermissionError("当前账号无权查看该任务。")
+                return d
             raise ValueError("任务不存在。")
     if path == "messages" and not sid:
         auth.require_feature(user, "messages")
@@ -672,6 +1013,9 @@ def _get_api_inner(path, q, sid, user):
     if path == "products":
         auth.require_feature(user, "products", "listings")
         return wb_ops.products(s, q.get("search", ""), 50)
+    if path == "catalog/status":
+        auth.require_feature(user, "products")
+        return {"sync": catalog_cache.status(sid), "serverTime": int(time.time())}
     if path == "catalog":
         auth.require_feature(user, "products")
         raw_cursor = q.get("cursor", "").strip()
@@ -786,11 +1130,11 @@ def _post_api_inner(path, b, user):
                 value = orders_sync.decimal_value(sv)
                 if value is None or not 0 <= value <= 1000:
                     raise ValueError("预警阈值须为 0 至 1000 之间的百分数。")
-            if k == "daily_time" and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", sv):
+            if k in ("daily_time", "cost_daily_time") and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", sv):
                 raise ValueError("时间格式应为 HH:MM。")
             if k == "cost_interval" and (not sv.isdigit() or not 1 <= int(sv) <= 1440):
                 raise ValueError("成本检查间隔为 1 至 1440 分钟。")
-            if k in ("schedule_enabled", "feishu_monthly") and sv not in ("1", "0"):
+            if k in ("schedule_enabled", "cost_schedule_enabled", "feishu_monthly") and sv not in ("1", "0"):
                 raise ValueError("开关选项无效。")
             if k in ("feishu_url", "feishu_old_url"):
                 if k == "feishu_old_url" and not sv:
@@ -855,6 +1199,12 @@ def _post_api_inner(path, b, user):
             raise ValueError("请确认要从工作台删除的具体店铺。")
         _require_store_access(user, sid)
         return shared.remove_store(sid, b.get("version"))
+    if path == "balances/refresh":
+        auth.require_feature(user, "overview")
+        req_stores = b.get("stores") if isinstance(b.get("stores"), list) and b.get("stores") else b.get("store")
+        ids = auth.filter_store_ids(user, req_stores)
+        ids = [i for i in ids if not shared.store(i)["sandbox"]]
+        return wb_finance.refresh_balances(ids, force=bool(b.get("force", True)))
     if path == "sync":
         auth.require_feature(user, "orders", "overview")
         req_stores = b.get("stores") if isinstance(b.get("stores"), list) and b.get("stores") else b.get("store")
@@ -912,11 +1262,12 @@ def _post_api_inner(path, b, user):
         return workflow.job("重查订单卖家售价", check_prices, "price-recheck")
     if path in ("feishu/sync", "feishu/costs"):
         auth.require_feature(user, "orders", "settings")
-        ids = auth.filter_store_ids(user, b.get("store"))
+        req_stores = b.get("stores") if isinstance(b.get("stores"), list) and b.get("stores") else b.get("store")
+        ids = auth.filter_store_ids(user, req_stores)
         if any(shared.store(i)["sandbox"] for i in ids):
             raise ValueError("沙盒订单不导出至采购业务表。")
         if path == "feishu/costs":
-            return workflow.job("回读飞书采购成本", lambda: workflow.poll_costs(ids), "feishu")
+            return workflow.job("回读飞书采购成本", lambda: workflow.poll_costs(ids, agent_id=tid), "feishu")
         since_val = shared.setting("purchase_since", agent_id=tid) or None
         return workflow.job("同步飞书采购表", lambda: workflow.feishu_sync(ids, since_created=since_val), "feishu")
     if path == "feishu/check":
@@ -1005,7 +1356,7 @@ def _post_api_inner(path, b, user):
         return orders_sync.set_cost(s["id"], str(b["orderId"]), b.get("cost"))
     if path == "listing/launch":
         auth.require_feature(user, "listings")
-        return workflow.launch(s)
+        return workflow.launch(s, direct=True)
     if path == "listing/track":
         auth.require_feature(user, "listings")
         require_write(s, "content", "prices")
@@ -1017,6 +1368,10 @@ def _post_api_inner(path, b, user):
             r = c.execute("SELECT * FROM listings WHERE id=? AND store_id=?", (b["id"], s["id"])).fetchone()
         if not r:
             raise ValueError("找不到该店的上架记录。")
+        import direct_listing
+        direct_result = direct_listing.recheck(r["id"],s["id"])
+        if direct_result is not None:
+            return direct_result
         if r["stage"] == "提交中":
             raise ValueError("请在插件回传结果后核对商品卡。")
         product = wb_ops.exact_product(s, r["vendor"])
@@ -1038,6 +1393,12 @@ def _post_api_inner(path, b, user):
         d = customer_schedule.manual_reply(s, b["kind"], b["messageId"], b["text"])
         shared.event("回复客户", b["kind"], s["id"])
         return d
+    if path == "rights/configure":
+        auth.require_feature(user, "rights")
+        return rights_auto.configure(s,b.get("enabled"))
+    if path == "rights/manual":
+        auth.require_feature(user, "rights")
+        return rights_auto.enqueue_manual(s, b.get("caseNo"), b.get("nmIds"))
     if path == "cases/save":
         auth.require_feature(user, "rights")
         return wb_ops.save_case(s, b["caseNo"], b["nmId"], b.get("text", ""), b.get("id"))
@@ -1059,6 +1420,11 @@ def _post_api_inner(path, b, user):
             return result.get("detail") or "库存已回查，商品已移入回收站。"
 
         return workflow.job("涉诉商品清零下架", withdraw, "withdraw-%s-%s" % (s["id"], b["nmId"]))
+    if path == "catalog/sync":
+        auth.require_feature(user, "products")
+        status = catalog_cache.queue(sid)
+        catalog_sync.start(sid)
+        return {"sync": status, "serverTime": int(time.time())}
     if path == "catalog/prices":
         auth.require_feature(user, "products")
         require_write(s, "prices")
@@ -1178,12 +1544,18 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return auth.arbitration_user(hdr[7:].strip())
 
+    def _provider_store_id(self):
+        hdr = self.headers.get("Authorization", "")
+        return rights_auto.provider_store(hdr[7:]) if hdr.startswith("Bearer ") else None
+
     def output(self, status, body, ctype, extra=None):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
+        if status != 304:
+            self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cache-Control", "no-store")
+        if not extra or "Cache-Control" not in extra:
+            self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "DENY")
         for k, v in (extra or {}).items():
@@ -1218,9 +1590,14 @@ class Handler(BaseHTTPRequestHandler):
             arb_ext = parsed.path in (
                 "/api/arbitration/status",
                 "/api/arbitration/recognize",
+                "/api/arbitration/manual",
                 "/api/arbitration/withdraw",
                 "/api/arbitration/job",
                 "/api/arbitration/pdf",
+                "/api/arbitration/observe",
+                "/api/arbitration/receipt",
+                "/api/arbitration/heartbeat",
+                "/api/arbitration/proof",
             )
             origin = self.headers.get("Origin", "")
             if api and origin:
@@ -1259,7 +1636,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.headers.get("Content-Type", "").startswith("application/json"):
                     raise PermissionError("需要 JSON 请求。")
                 size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= 160000:
+                max_body = 1048576 if path == "extension/publish" and self.headers.get("Authorization","").startswith("Bearer ") else 160000
+                if not 0 < size <= max_body:
                     raise ValueError("请求长度超限。")
                 body = json.loads(self.rfile.read(size))
                 if not isinstance(body, dict):
@@ -1269,12 +1647,21 @@ class Handler(BaseHTTPRequestHandler):
                     if not hdr.startswith("Bearer "):
                         raise PermissionError("需要扩展会话。")
                     result = workflow.bridge(path.split("/")[-1], hdr[7:], body)
+                elif path in ("arbitration/observe","arbitration/receipt","arbitration/heartbeat"):
+                    provider = self._provider_store_id()
+                    if not provider or body.get("store")!=provider:
+                        raise PermissionError("此接口需要该店专属的授权投诉数据源。")
+                    callback = {"arbitration/observe":rights_auto.observe,"arbitration/receipt":rights_auto.receipt,
+                                "arbitration/heartbeat":rights_auto.heartbeat}[path]
+                    result = callback(shared.store(provider),body)
                 elif arb_ext:
                     arb_user = self._bearer_arb_user()
                     if not arb_user:
                         raise UnauthorizedError("仲裁插件令牌无效或已停用，请在工作台重新生成。")
                     auth.require_feature(arb_user, "rights")
-                    if path == "arbitration/recognize":
+                    if path == "arbitration/manual":
+                        result = post_api("rights/manual", body, user=arb_user)
+                    elif path == "arbitration/recognize":
                         result = post_api("arbitration/recognize", body, user=arb_user)
                     elif path == "arbitration/withdraw":
                         result = post_api("cases/withdraw", body, user=arb_user)
@@ -1314,6 +1701,15 @@ class Handler(BaseHTTPRequestHandler):
                         "features": auth.FEATURES,
                         "branding": auth.resolve_branding(user, host=host, brand_slug=query.get("brand", "")),
                     }
+                elif path in ("arbitration/status","arbitration/proof") and self._provider_store_id():
+                    provider = self._provider_store_id()
+                    store = shared.store(provider)
+                    if path == "arbitration/status":
+                        result = {"stores":rights_auto.watches([store])}
+                    elif query.get("store")==provider:
+                        result = rights_auto.proof(store,query.get("claimId"),query.get("attemptId"),provider=True)
+                    else:
+                        raise PermissionError("附件不属于此数据源。")
                 elif arb_ext:
                     arb_user = self._bearer_arb_user() or self._session_user()
                     if not arb_user:
@@ -1323,35 +1719,40 @@ class Handler(BaseHTTPRequestHandler):
                         stores = [s for s in auth.visible_stores(arb_user, shared.stores()) if not s["sandbox"]]
                         result = {
                             "user": arb_user["displayName"],
-                            "stores": [
-                                {
-                                    "id": s["id"],
-                                    "name": s["name"],
-                                    "readonly": bool(s["readonly"]),
-                                    "canWithdraw": (not s["readonly"])
-                                    and (s["expires"] > time.time())
-                                    and ((s["scopes"] & 18) == 18),
-                                }
-                                for s in stores
-                            ],
+                            "stores": rights_auto.watches(stores),
                         }
+                    elif path == "arbitration/manual":
+                        result = get_api("rights/manual", query, user=arb_user)
                     elif path == "arbitration/job":
                         result = get_api("job", query, user=arb_user)
                     elif path == "arbitration/pdf":
                         result = get_api("case-pdf", query, user=arb_user)
+                    elif path == "arbitration/proof":
+                        _require_store_access(arb_user,query.get("store",""))
+                        result = rights_auto.proof(shared.store(query["store"]),query.get("claimId"),query.get("attemptId"))
                     else:
                         raise ValueError("未知仲裁插件接口。")
                 else:
                     user = self._session_user()
                     if not user:
                         raise UnauthorizedError("请先登录工作台。")
-                    if path == "order-image":
-                        raw, mime = order_thumbnail(query.get("store", ""), query.get("order", ""), user=user)
-                        self.output(200, raw, mime)
+                    if path in ("order-image", "product-image"):
+                        size = query.get("size", "full")
+                        if path == "order-image":
+                            raw, mime, etag = order_thumbnail(query.get("store", ""), query.get("order", ""), user, size)
+                        else:
+                            raw, mime, etag = product_thumbnail(query.get("store", ""), query.get("nm", ""), user, size)
+                        headers = {"Cache-Control": "private, no-cache", "Vary": "Cookie", "ETag": etag}
+                        tags = {tag.strip() for tag in self.headers.get("If-None-Match", "").split(",")}
+                        if tags.intersection({etag, "W/" + etag, "*"}):
+                            self.output(304, b"", mime, headers)
+                        else:
+                            self.output(200, raw, mime, headers)
                         return
-                    if path == "product-image":
-                        raw, mime = product_thumbnail(query.get("store", ""), query.get("nm", ""), user=user)
-                        self.output(200, raw, mime)
+                    if path == "rights/plugin.zip":
+                        auth.require_feature(user,"rights")
+                        self.output(200,_extension_zip_bytes("arbitration-extension"),"application/zip",
+                                    {"Content-Disposition":'attachment; filename="wb-desk-arbitration.zip"'})
                         return
                     if path == "extension/package.zip":
                         auth.require_feature(user, "listings")
@@ -1365,11 +1766,15 @@ class Handler(BaseHTTPRequestHandler):
                     query["_host"] = host
                     result = get_api(path, query, user=user)
             if isinstance(result, bytes):
+                disposition = 'attachment; filename="WB-case-reply.pdf"'
+                if path == "arbitration/proof":
+                    label = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", query.get("claimId", ""))[:80]
+                    disposition += "; filename*=UTF-8''" + quote("WB-" + label + "-reply.pdf", safe="")
                 self.output(
                     200,
                     result,
                     "application/pdf",
-                    {"Content-Disposition": 'attachment; filename="WB-case-reply.pdf"'},
+                    {"Content-Disposition": disposition},
                 )
                 return
             self.output(
@@ -1402,7 +1807,10 @@ def initialize():
     shared.bootstrap()
     auth.init()
     orders_sync.init_db()
+    wb_finance.init_db()
     wb_ops.init_ops()
+    catalog_cache.init()
+    image_cache.init()
     workflow.init()
     customer_schedule.init()
 

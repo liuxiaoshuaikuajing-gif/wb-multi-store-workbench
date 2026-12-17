@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS wb_orders (
 );
 CREATE INDEX IF NOT EXISTS wb_orders_created ON wb_orders(created_at);
 CREATE INDEX IF NOT EXISTS wb_orders_rid ON wb_orders(store_id,rid);
+CREATE INDEX IF NOT EXISTS wb_orders_order_shop ON wb_orders(order_id,store_name);
 CREATE TABLE IF NOT EXISTS order_sync_state(store_id TEXT PRIMARY KEY, watermark INTEGER NOT NULL, history_start INTEGER);
 CREATE TABLE IF NOT EXISTS order_api_backoff(
   store_id TEXT NOT NULL, area TEXT NOT NULL, resume_at INTEGER NOT NULL, PRIMARY KEY(store_id,area)
@@ -119,8 +120,11 @@ def cost_state(cost, price, threshold=40):
     return {"ratio": float(round(c / p * 100, 4)), "warning": "预警" if c * 100 >= p * t else "正常"}
 
 
-CANCELED_SUPPLIER_STATUSES = frozenset({"cancel"})
-CANCELED_WB_STATUSES = frozenset({"canceled", "canceled_by_client", "declined_by_client", "declined"})
+CANCELED_SUPPLIER_STATUSES = frozenset({"cancel", "cancel_carrier"})
+CANCELED_WB_STATUSES = frozenset({"canceled", "canceled_by_client", "declined_by_client", "declined",
+                                  "canceled_by_carrier", "canceled_by_wb", "defect"})
+PROCUREMENT_WB_STATUSES = frozenset({"waiting", "sorted", "sold", "ready_for_pickup", "postponed_delivery",
+                                    "accepted_by_carrier", "sent_to_carrier", "delivering_by_carrier"})
 
 LIFECYCLE_LABELS = {
     "canceled": "已取消",
@@ -620,6 +624,97 @@ def sync_statuses(store, now=None, days=30):
     return len(updates)
 
 
+def _collect_status_receipts(payload, requested, receipts, *, archive=False):
+    if not isinstance(payload, dict) or not isinstance(payload.get("orders"), list):
+        raise ValueError("WB 回传的订单状态清单格式异常")
+    for item in payload["orders"]:
+        if not isinstance(item, dict):
+            continue
+        oid = str(item.get("id") or "")
+        if oid not in requested:
+            continue
+        status = item.get("status") if archive else item
+        if not isinstance(status, dict) or oid in receipts:
+            receipts[oid] = None
+            continue
+        supplier = str(status.get("supplierStatus") or "").strip().lower()
+        wb = str(status.get("wbStatus") or "").strip().lower()
+        if is_canceled_status(supplier, wb):
+            receipts[oid] = (supplier, wb, 1)
+        elif supplier in ("new", "confirm", "complete") and wb in PROCUREMENT_WB_STATUSES:
+            receipts[oid] = (supplier, wb, 0)
+        else:
+            receipts[oid] = None
+
+
+def _missing_status_receipts(store, rows):
+    requested = {r["order_id"]: r for r in rows}
+    receipts = {}
+    ids = list(requested)
+    for start in range(0, len(ids), 1000):
+        chunk = ids[start:start+1000]
+        reply = _wb(store, "marketplace", "/api/v3/orders/status", "POST", {"orders": [int(i) for i in chunk]})
+        _collect_status_receipts(reply, set(chunk), receipts)
+
+    # The active endpoint omits archived orders. Around month boundaries WB may file them
+    # under a different month than the Beijing procurement sheet.
+    archives = {}
+    archive_age = datetime.now(BJ) - timedelta(days=89)
+    for oid in requested.keys() - receipts.keys():
+        created = _timestamp(requested[oid]["created_at"])
+        if created < archive_age:
+            for stamp in (created, created.astimezone(timezone.utc)):
+                archives.setdefault((stamp.year, stamp.month), set()).add(oid)
+    for (year, month), month_ids in sorted(archives.items()):
+        wanted = month_ids - receipts.keys()
+        cursor, seen = 0, set()
+        while wanted - receipts.keys():
+            query = urlencode({"year": year, "month": month, "next": cursor, "limit": 1000})
+            reply = _wb(store, "marketplace", "/api/marketplace/v3/fbs/orders/archive?" + query)
+            _collect_status_receipts(reply, wanted, receipts, archive=True)
+            following = reply.get("next")
+            if not reply["orders"] or following in (None, 0, "0"):
+                break
+            if type(following) is not int or following <= cursor or following in seen:
+                raise ValueError("WB 历史订单分页游标异常")
+            seen.add(following)
+            cursor = following
+    return receipts
+
+
+def verified_missing_orders(rows, result):
+    """Only a fresh status receipt from the original seller authorizes a missing row."""
+    by_store = {}
+    approved = set()
+    for row in rows:
+        by_store.setdefault(row["store_id"], []).append(row)
+    for sid, candidates in by_store.items():
+        first = candidates[0]
+        try:
+            store = shared.store(sid)
+            snapshot = (first["connection_version"], first["owner_agent_id"], first["store_group"])
+            if (store.get("connection_version"), store.get("owner_agent_id"), store.get("store_group", "new")) != snapshot:
+                raise ValueError("店铺归属或接入版本已变化")
+            receipts = _missing_status_receipts(store, candidates)
+            updates = [(*status, sid, oid) for oid, status in receipts.items() if status]
+            with database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                current = db.execute("""SELECT connection_version,owner_agent_id,store_group FROM stores
+                     WHERE id=? AND sandbox=0 AND removed_at IS NULL""", (sid,)).fetchone()
+                if not current or tuple(current) != snapshot:
+                    raise ValueError("WB 核验期间店铺归属或接入版本已变化")
+                db.executemany("""UPDATE wb_orders SET supplier_status=?,wb_status=?,is_canceled=?
+                              WHERE store_id=? AND order_id=?""", updates)
+            approved.update((sid, oid) for _, _, canceled, _, oid in updates if not canceled)
+            unknown = len(candidates) - len(updates)
+            if unknown:
+                raise ValueError("有 {} 笔缺行未收到唯一、可识别的 WB 订单状态，已延后补写".format(unknown))
+            resolve_issue(sid, "缺单状态核验", "")
+        except Exception as exc:
+            _issue_summary(result, sid, "缺单状态核验", "", shared.short_error(exc))
+    return approved
+
+
 def sync_warehouses(store, now=None, force=False):
     sid = str(store["id"])
     now = int(now or time.time())
@@ -944,17 +1039,26 @@ def business_sheet_url(group="new", month=None, agent_id=None):
     return resolve_url(group=group, month=month, agent_id=agent_id)
 
 
-def sync_feishu(store_id=None, store_ids=None, since_created=None):
+def sync_feishu(store_id=None, store_ids=None, since_created=None, *, business_day=None,
+                missing_only=False, order_keys=None, reconcile=False, agent_id=...):
     from orders_feishu import export_orders
 
     with SYNC_LOCK:
-        result = {"inserted": 0, "exported": 0, "costs_read": 0, "images": 0, "errors": []}
+        result = {"inserted": 0, "exported": 0, "costs_read": 0, "images": 0, "moved": 0,
+                  "operations": 0, "blocked": 0, "remaining": False, "errors": []}
         try:
-            export_orders(result, store_id, store_ids, since_created=since_created)
+            export_orders(result, store_id, store_ids, since_created=since_created,
+                          business_day=business_day, missing_only=missing_only, order_keys=order_keys,
+                          reconcile=reconcile, agent_id=agent_id)
             resolve_issue("", "飞书同步", "")
         except Exception as err:
             _issue_summary(result, "", "飞书同步", "", err)
         return result
+
+
+def reconcile_feishu(store_ids, since_created=None, *, agent_id=...):
+    return sync_feishu(store_ids=list(store_ids or ()), since_created=since_created,
+                       reconcile=True, agent_id=agent_id)
 
 
 def poll_costs(store_ids=None):

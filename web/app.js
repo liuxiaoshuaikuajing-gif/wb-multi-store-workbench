@@ -35,6 +35,14 @@
     ovStartDate = "",
     ovEndDate = "",
     ovStores = [],
+    ovAgentId = "",
+    costStartDate = "",
+    costEndDate = "",
+    costPreset = "",
+    balShowDetail = false,
+    costViewMode = "day",
+    balAutoSyncKey = "",
+    pendingBalSync = null,
     current = "",
     adminUsersCache = null,
     agentsCache = null,
@@ -215,32 +223,51 @@
     ui.actions[id + "-retry"] = refresh;
     return { load, refresh };
   };
-  ui.photo = (url, order) => {
-    let s = "";
-    try {
-      if (url && new URL(url).protocol === "https:") {
-        s = order
-          ? "/api/order-image?" + new URLSearchParams({ store: order.store_id, order: order.order_id })
-          : url;
-      }
-    } catch {}
-    return s
-      ? `<img src="${e(s)}" loading="lazy" referrerpolicy="no-referrer" alt="商品图片">`
-      : `<span class="placeholder">${icon("box")}</span>`;
-  };
-  ui.productPhoto = (url, storeId, nmId, cls = "msg-thumb") => {
-    let s = "";
-    try {
-      if (url && new URL(url).protocol === "https:") {
-        s =
-          storeId && nmId
-            ? "/api/product-image?" + new URLSearchParams({ store: storeId, nm: String(nmId) })
-            : url;
-      }
-    } catch {}
-    return s
-      ? `<img class="${e(cls)}" src="${e(s)}" loading="lazy" referrerpolicy="no-referrer" alt="商品图片">`
-      : `<span class="${e(cls)} placeholder">${icon("box")}</span>`;
+  function photoButton(url, path, params, cls, label) {
+    if (!url || !params.store || !(params.nm || params.order)) {
+      return `<span class="${e(cls)} placeholder">${icon("box")}</span>`;
+    }
+    const src = "/api/" + path + "?" + new URLSearchParams(params);
+    return `<button type="button" class="img-zoom-btn" data-act="previewPhoto" data-full="${e(src)}&amp;size=full" data-label="${e(label)}" title="点击查看大图">
+      <img class="${e(cls)}" src="${e(src)}&amp;size=thumb" loading="lazy" decoding="async" alt="${e(label)}"></button>`;
+  }
+  ui.photo = (url, order) =>
+    photoButton(url, "order-image", { store: order?.store_id, order: order?.order_id }, "", order?.article || "订单商品图片");
+  ui.productPhoto = (url, store, nm, cls = "msg-thumb", label = "") =>
+    photoButton(url, "product-image", { store, nm }, cls, label || (nm ? "WB " + nm : "商品图片"));
+
+  ui.actions.previewPhoto = (el) => {
+    const dialog = document.createElement("dialog");
+    dialog.setAttribute("aria-label", "商品图片预览");
+    dialog.innerHTML = `<div class="dialog-head"><h2>${e(el.dataset.label)}</h2>
+      <button type="button" class="icon-button" aria-label="关闭" data-dismiss>${icon("x")}</button></div>
+      <div class="dialog-content"><div class="img-lightbox-stage"><img src="${e(el.dataset.full)}" alt="商品大图"></div>
+      <div class="row-actions"><button type="button" class="btn compact" data-step="-25">缩小</button>
+      ${[50, 100, 150, 250].map(n => `<button type="button" class="btn compact" data-level="${n}">${n}%</button>`).join("")}
+      <button type="button" class="btn compact" data-step="25">放大</button><output aria-live="polite"></output>
+      <button type="button" class="btn" data-dismiss>关闭</button></div></div>`;
+    const stage = dialog.querySelector(".img-lightbox-stage");
+    let zoom = 100;
+    function setZoom(value) {
+      zoom = Math.max(40, Math.min(400, value));
+      stage.querySelector("img").style.height = Math.round(380 * zoom / 100) + "px";
+      dialog.querySelector("output").textContent = zoom + "%";
+    }
+    dialog.addEventListener("click", (event) => {
+      const button = event.target.closest("button");
+      if (!button) return;
+      if (button.hasAttribute("data-dismiss")) dialog.close();
+      else if (button.dataset.level) setZoom(Number(button.dataset.level));
+      else if (button.dataset.step) setZoom(zoom + Number(button.dataset.step));
+    });
+    stage.addEventListener("wheel", (event) => {
+      event.preventDefault();
+      setZoom(zoom + (event.deltaY < 0 ? 15 : -15));
+    }, { passive: false });
+    dialog.addEventListener("close", () => dialog.remove(), { once: true });
+    document.body.appendChild(dialog);
+    setZoom(100);
+    dialog.showModal();
   };
   ui.chooseShop = () =>
     `<div class="panel select-prompt"><span class="tile-icon violet">${icon("store")}</span><h2>选择要操作的店铺</h2><p class="meta">当前操作需要指定目标 WB 店铺。</p><select class="field" aria-label="选择操作店铺" data-change="pick-shop">${shopOptions("")}</select></div>`;
@@ -364,21 +391,36 @@
           ? "warn"
           : "";
   }
+  function ovScopedFormalStores() {
+    const formal = ui.stores.filter((s) => !s.sandbox);
+    if (!ui.isAdmin() || !ovAgentId || ovAgentId === "all") return formal;
+    if (ovAgentId === "main") return formal.filter((s) => !s.owner_agent_id);
+    return formal.filter((s) => String(s.owner_agent_id || "") === String(ovAgentId));
+  }
   function ovSelectedIds() {
     if (ui.sid) return [ui.sid];
-    const valid = new Set(ui.stores.filter((s) => !s.sandbox).map((s) => String(s.id)));
+    const valid = new Set(ovScopedFormalStores().map((s) => String(s.id)));
     return ovStores.filter((id) => valid.has(String(id)));
+  }
+  function ovAgentLabel() {
+    if (!ovAgentId || ovAgentId === "all") return "";
+    if (ovAgentId === "main") return "主工作台（自己）";
+    const ag = (ui.agents || []).find((a) => String(a.id) === String(ovAgentId));
+    return ag ? `代理 · ${ag.displayName || ag.username}` : "指定代理";
   }
   function ovScopeLabel(formalCount) {
     const scope = ui.store();
     if (scope) return scope.name;
     const picked = ovSelectedIds();
-    if (!picked.length) return `全部授权店铺（${formalCount} 家）`;
+    const agLabel = ovAgentLabel();
     if (picked.length === 1) {
       const hit = ui.stores.find((s) => String(s.id) === String(picked[0]));
       return hit ? hit.name : "1 家店铺";
     }
-    return `已选 ${picked.length} 家店铺`;
+    if (picked.length > 1) return `${agLabel ? agLabel + " · " : ""}已选 ${picked.length} 家店铺`;
+    if (agLabel) return `${agLabel}（${formalCount} 家）`;
+    if (ui.isAdmin() && (ui.agents || []).length) return `全部主体汇总（主工作台 + ${ui.agents.length} 家代理，共 ${formalCount} 家）`;
+    return `全部授权店铺（${formalCount} 家）`;
   }
   function homeOrders(rs) {
     if (!rs.length) return ui.empty("该条件下暂无 FBS 订单", "可调整日期范围、切换店铺，或点击“刷新拉取 FBS”。");
@@ -419,6 +461,212 @@
       )
       .join("")}</tbody></table></div>`;
   }
+  function fmtDelta(v) {
+    if (v == null) return "—";
+    const num = Number(v);
+    const sign = num > 0 ? "+" : num < 0 ? "-" : "";
+    return `${sign}¥${money(Math.abs(num))}`;
+  }
+  function deltaToneClass(v) {
+    if (v == null) return "delta-muted";
+    return Number(v) > 0 ? "delta-up" : Number(v) < 0 ? "delta-down" : "delta-flat";
+  }
+  function balanceDetailHtml(bal) {
+    const rows = (bal && bal.stores) || [];
+    if (!rows.length) return ui.empty("暂无正式店铺余额记录");
+    return `<div class="table-scroll"><table><thead><tr><th>店铺（点击看单店）</th><th class="num">实时余额</th><th class="num">昨日余额</th><th class="num">相比昨天</th><th class="num">可提现</th><th>更新时间</th></tr></thead><tbody>${rows
+      .map((r) => {
+        const curStr = r.current != null ? "¥" + money(r.current) : r.hasScope ? "待同步" : "无财务权限";
+        const yestStr = r.yesterday != null ? "¥" + money(r.yesterday) : "—";
+        const dStr = r.delta != null ? fmtDelta(r.delta) : r.hasToday ? "首日建档" : "—";
+        const wdStr = r.forWithdraw != null ? "¥" + money(r.forWithdraw) : "—";
+        return `<tr><td><button type="button" class="text-btn" data-act="ov-focus-store" data-store="${e(r.storeId)}">${e(r.storeName)}</button></td><td class="num"><strong>${e(curStr)}</strong></td><td class="num">${e(yestStr)}</td><td class="num"><strong class="${deltaToneClass(r.delta)}">${e(dStr)}</strong></td><td class="num">${e(wdStr)}</td><td class="meta">${r.updatedAt ? e(at(r.updatedAt)) : "未同步"}</td></tr>`;
+      })
+      .join("")}</tbody></table></div>`;
+  }
+  function balancePanelHtml(bal, scope) {
+    if (scope && scope.sandbox) {
+      return ui.panel("店铺账户余额", ui.empty("测试沙盒不提供 WB 财务余额接口", "请切换到正式店铺或全部店铺查看真实余额。"));
+    }
+    const b = bal || { totalStores: 0, coveredStores: 0, todayStores: 0, comparedStores: 0, totalCurrent: 0, totalForWithdraw: 0, stores: [] };
+    let deltaMain = "待同步";
+    let deltaClass = "delta-muted";
+    let deltaBadge = ui.badge("待同步余额快照");
+    let deltaSub = "点击「刷新余额」拉取各店最新账户余额";
+    if (b.delta != null) {
+      deltaMain = fmtDelta(b.delta);
+      deltaClass = deltaToneClass(b.delta);
+      deltaBadge =
+        b.delta > 0
+          ? ui.badge(`较昨日 +¥${money(b.delta)}`, "good")
+          : b.delta < 0
+            ? ui.badge(`较昨日 -¥${money(Math.abs(b.delta))}`, "bad")
+            : ui.badge("较昨日持平 ¥0.00");
+      deltaSub = `昨日 ${e(b.yesterdayDate || "")}：¥${money(b.yesterdayTotal)}（已对比 ${b.comparedStores}/${b.totalStores} 家）`;
+    } else if (b.todayStores > 0) {
+      deltaMain = "暂无昨日对比";
+      deltaBadge = ui.badge("今日已建档 · 明日起自动对比");
+      deltaSub = "昨日尚无余额快照，今天起系统会自动保留每日余额用于明日对比";
+    }
+    const curText = b.coveredStores ? `¥${money(b.totalCurrent)}` : b.needsSync ? "正在同步…" : "—";
+    const wdText = b.coveredStores ? `¥${money(b.totalForWithdraw)}` : "—";
+    const timeNote = b.lastUpdated ? `更新于 ${at(b.lastUpdated)}` : "等待首次同步";
+    const cards = `<div class="balance-grid">
+      <div class="balance-item">
+        <div class="balance-label"><span>当前实时余额</span><span class="tile-icon green">${icon("wallet")}</span></div>
+        <div class="balance-val">${e(curText)}</div>
+        <div class="balance-sub">覆盖 ${b.coveredStores}/${b.totalStores} 家正式店 · ${e(timeNote)}</div>
+      </div>
+      <div class="balance-item">
+        <div class="balance-label"><span>相比昨天增减</span><span class="tile-icon violet">${icon("chart")}</span></div>
+        <div class="balance-val ${deltaClass}">${e(deltaMain)}</div>
+        <div class="balance-sub">${deltaSub}</div>
+      </div>
+      <div class="balance-item">
+        <div class="balance-label"><span>当前可提现金额</span><span class="tile-icon blue">${icon("store")}</span></div>
+        <div class="balance-val">${e(wdText)}</div>
+        <div class="balance-sub">已出账可结汇/提现部分（CNY）</div>
+      </div>
+    </div>`;
+    const headActions =
+      deltaBadge +
+      ui.btn("刷新余额", "ov-refresh-balance", "refresh", "compact") +
+      (b.stores && b.stores.length > 1
+        ? ui.btn(balShowDetail ? "收起各店明细" : `各店明细 (${b.stores.length})`, "ov-toggle-balance-detail", "", "compact")
+        : "");
+    return `<section class="panel balance-panel"><div class="section-head"><div><h2>店铺实时余额</h2></div><div class="row-actions">${headActions}</div></div>${cards}${balShowDetail && b.stores && b.stores.length > 1 ? balanceDetailHtml(b) : ""}</section>`;
+  }
+  function bjDate(offsetDays = 0) {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Shanghai",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date(Date.now() + offsetDays * 86400000));
+  }
+  function costPanelHtml(costSum, dr, scopeText) {
+    const cs = costSum || {
+      totalCost: 0,
+      todayCost: 0,
+      todayFilled: 0,
+      todayOrders: 0,
+      filledCount: 0,
+      pendingCount: 0,
+      warningCount: 0,
+      orderCount: 0,
+      costRatio: null,
+      lastCostSync: null,
+      dateRange: null,
+      byDay: [],
+      byStore: [],
+    };
+    const cdr = cs.dateRange || dr;
+    const isSingleDay = cdr.startDate && cdr.startDate === cdr.endDate;
+    const rangeLabel = isSingleDay ? `${cdr.startDate}（单日）` : `${cdr.startDate} ~ ${cdr.endDate}`;
+    const canPull = ui.can("orders") || ui.can("settings");
+    const syncNote = cs.lastCostSync ? `最近拉取 ${at(cs.lastCostSync)}` : "尚未从飞书回读";
+    const ratioBadge = cs.costRatio != null ? ui.badge(`综合成本率 ${cs.costRatio}%`, cs.costRatio >= Number(ui.settings.threshold || 25) ? "bad" : "good") : ui.badge("待核成本率");
+    const modeBtn = ui.btn(costViewMode === "day" ? "按店铺查看" : "按日期查看", "ov-toggle-cost-view", "", "compact");
+    const pullBtn = canPull ? ui.btn("立即拉取飞书成本", "ov-pull-costs", "refresh", "compact") : "";
+    const presetDefs = [
+      ["follow", "跟随总览"],
+      ["today", "今日"],
+      ["yesterday", "昨日"],
+      ["7", "近 7 天"],
+      ["30", "近 30 天"],
+    ];
+    const activeMode = costStartDate || costEndDate ? costPreset || "custom" : "follow";
+    const presetHtml = presetDefs
+      .map(
+        ([mode, label]) =>
+          `<button type="button" class="${activeMode === mode ? "on" : ""}" data-act="ov-cost-preset" data-mode="${mode}">${label}</button>`,
+      )
+      .join("");
+    const costFilterBar = `<form class="toolbar cost-toolbar" data-submit="ov-apply-cost-date">
+      <div class="segment">${presetHtml}</div>
+      <label class="field-inline"><span>开始</span><input type="date" name="costStartDate" value="${e(cdr.startDate)}"></label>
+      <label class="field-inline"><span>结束</span><input type="date" name="costEndDate" value="${e(cdr.endDate)}"></label>
+      <button class="btn compact" type="submit">按日期查看</button>
+      ${cdr.custom ? ui.btn("恢复跟随总览", "ov-cost-reset", "", "compact") : ""}
+    </form>`;
+    const summaryBoxes = `<div class="balance-grid">
+      <div class="balance-item">
+        <div class="balance-label"><span>${isSingleDay ? "指定日采购成本" : "所选区间采购总成本"}</span><span class="tile-icon rose">${icon("box")}</span></div>
+        <div class="balance-val">¥${e(money(cs.totalCost || 0))}</div>
+        <div class="balance-sub">${e(rangeLabel)} · 已填 ${cs.filledCount || 0} / ${cs.orderCount || 0} 笔（待填 ${cs.pendingCount || 0} 笔）</div>
+      </div>
+      <div class="balance-item">
+        <div class="balance-label"><span>今日采购成本</span><span class="tile-icon amber">${icon("wallet")}</span></div>
+        <div class="balance-val">¥${e(money(cs.todayCost || 0))}</div>
+        <div class="balance-sub">今日已填 ${cs.todayFilled || 0} / ${cs.todayOrders || 0} 笔有效单</div>
+      </div>
+      <div class="balance-item">
+        <div class="balance-label"><span>综合采购成本率</span><span class="tile-icon violet">${icon("chart")}</span></div>
+        <div class="balance-val">${cs.costRatio != null ? e(cs.costRatio + "%") : "—"}</div>
+        <div class="balance-sub">预警 ${cs.warningCount || 0} 笔 · ${e(syncNote)}</div>
+      </div>
+    </div>`;
+    let tableHtml = "";
+    if (costViewMode === "store") {
+      const sRows = cs.byStore || [];
+      tableHtml = sRows.length
+        ? `<div class="table-scroll"><table><thead><tr><th>店铺（点击看单店）</th><th class="num">今日成本</th><th class="num">${isSingleDay ? "当日采购成本" : "所选区间总成本"}</th><th class="num">已填 / 有效订单</th><th class="num">对应已核售价</th><th class="num">成本率</th><th class="num">预警</th></tr></thead><tbody>${sRows
+            .map(
+              (r) =>
+                `<tr><td><button type="button" class="text-btn" data-act="ov-focus-store" data-store="${e(r.storeId)}">${e(r.storeName)}</button></td><td class="num">¥${e(money(r.todayCost))}</td><td class="num"><strong>¥${e(money(r.cost))}</strong></td><td class="num">${e(r.filled)} / ${e(r.orders)} <span class="tiny">待填 ${e(r.pending)}</span></td><td class="num">¥${e(money(r.coveredSales))}</td><td class="num">${r.costRatio != null ? e(r.costRatio + "%") : "—"}</td><td class="num">${r.warnings ? ui.badge(r.warnings + " 笔", "bad") : "0"}</td></tr>`,
+            )
+            .join("")}</tbody></table></div>`
+        : ui.empty("该日期范围内暂无分店采购成本数据", "可调整上方日期，或点击“立即拉取飞书成本”。");
+    } else {
+      const dRows = cs.byDay || [];
+      tableHtml = dRows.length
+        ? `<div class="table-scroll"><table><thead><tr><th>下单日期（点击查该日）</th><th class="num">有效订单</th><th class="num">已填 / 待填成本</th><th class="num">每日采购总成本</th><th class="num">对应已核售价</th><th class="num">成本率</th><th class="num">超阈值预警</th></tr></thead><tbody>${dRows
+            .map(
+              (r) =>
+                `<tr><td><button type="button" class="text-btn mono" data-act="ov-pick-cost-day" data-day="${e(r.day)}">${e(r.day)}</button></td><td class="num">${e(r.orders)} 单</td><td class="num">${e(r.filled)} / <span class="meta">${e(r.pending)} 待填</span></td><td class="num"><strong>¥${e(money(r.cost))}</strong></td><td class="num">¥${e(money(r.coveredSales))}</td><td class="num">${r.costRatio != null ? e(r.costRatio + "%") : "—"}</td><td class="num">${r.warnings ? ui.badge(r.warnings + " 笔", "bad") : "0"}</td></tr>`,
+            )
+            .join("")}</tbody></table></div>`
+        : ui.empty("该日期范围内暂无采购成本记录", "可选择其他日期范围，或点击“立即拉取飞书成本”。");
+    }
+    return `<section class="panel balance-panel"><div class="section-head"><div><h2>每日采购成本统计（飞书拉取）</h2><div class="meta">${e(rangeLabel)} · ${e(scopeText)} · ${e(syncNote)}</div></div><div class="row-actions">${ratioBadge}${modeBtn}${pullBtn}</div></div>${costFilterBar}${summaryBoxes}${tableHtml}</section>`;
+  }
+  function agentSummaryPanelHtml(agentRows, dr) {
+    if (!ui.isAdmin() || ui.sid || !agentRows || !agentRows.length) return "";
+    const curAgent = ovAgentId || "";
+    const totals = agentRows.reduce(
+      (acc, r) => {
+        acc.storeCount += r.storeCount || 0;
+        acc.orders += r.orders || 0;
+        acc.todayOrders += r.todayOrders || 0;
+        acc.sales += r.sales || 0;
+        acc.costTotal += r.costTotal || 0;
+        acc.balanceCurrent += r.balanceCurrent || 0;
+        if (r.balanceDelta != null) {
+          acc.balanceDelta += r.balanceDelta;
+          acc.hasDelta = true;
+        }
+        return acc;
+      },
+      { storeCount: 0, orders: 0, todayOrders: 0, sales: 0, costTotal: 0, balanceCurrent: 0, balanceDelta: 0, hasDelta: false },
+    );
+    const bodyRows = agentRows
+      .map((r) => {
+        const isCurrent = curAgent === r.agentId;
+        const deltaHtml =
+          r.balanceDelta != null
+            ? `<strong class="${deltaToneClass(r.balanceDelta)}">${e(fmtDelta(r.balanceDelta))}</strong>`
+            : '<span class="meta">—</span>';
+        const actionBtn = isCurrent
+          ? ui.btn("恢复全部汇总", "ov-pick-agent-btn", "", "compact", 'data-agent=""')
+          : ui.btn("查看总数据", "ov-pick-agent-btn", "", "compact", `data-agent="${e(r.agentId)}"`);
+        const disabledTag = r.enabled === false ? " " + ui.badge("停用", "bad") : "";
+        return `<tr class="${isCurrent ? "row-active" : ""}"><td><button type="button" class="text-btn" data-act="ov-pick-agent-btn" data-agent="${e(r.agentId)}"><strong>${e(r.label)}</strong></button>${disabledTag}${isCurrent ? " " + ui.badge("当前查看", "accent") : ""}</td><td class="num">${e(r.storeCount)} 家</td><td class="num"><strong>${e(r.orders)}</strong> <span class="tiny">今日 ${e(r.todayOrders)}</span></td><td class="num">¥${e(money(r.sales))}</td><td class="num">¥${e(money(r.costTotal))}</td><td class="num"><strong>¥${e(money(r.balanceCurrent))}</strong></td><td class="num">${deltaHtml}</td><td>${actionBtn}</td></tr>`;
+      })
+      .join("");
+    const totalDeltaHtml = totals.hasDelta ? `<strong class="${deltaToneClass(totals.balanceDelta)}">${e(fmtDelta(totals.balanceDelta))}</strong>` : '<span class="meta">—</span>';
+    const totalRow = `<tr class="sum-row"><td><strong>全部主体合计（主工作台 + ${agentRows.length - 1} 家代理）</strong></td><td class="num"><strong>${e(totals.storeCount)} 家</strong></td><td class="num"><strong>${e(totals.orders)}</strong> <span class="tiny">今日 ${e(totals.todayOrders)}</span></td><td class="num"><strong>¥${e(money(totals.sales))}</strong></td><td class="num"><strong>¥${e(money(totals.costTotal))}</strong></td><td class="num"><strong>¥${e(money(totals.balanceCurrent))}</strong></td><td class="num">${totalDeltaHtml}</td><td>${curAgent ? ui.btn("查看全部汇总", "ov-pick-agent-btn", "", "compact", 'data-agent=""') : ui.badge("已汇总", "good")}</td></tr>`;
+    return `<section class="panel balance-panel"><div class="section-head"><div><h2>各主体运营汇总（主工作台与代理）</h2><div class="meta">${e(dr.startDate)} ~ ${e(dr.endDate)} · 点击任意主体可切换上方运营总览至该主体全部店铺数据</div></div><div class="row-actions">${curAgent ? ui.btn("恢复全部汇总", "ov-pick-agent-btn", "", "compact", 'data-agent=""') : ui.badge("全部主体汇总中", "accent")}</div></div><div class="table-scroll"><table><thead><tr><th>数据主体</th><th class="num">正式店铺</th><th class="num">有效订单（今日）</th><th class="num">已核价销售额</th><th class="num">区间采购成本</th><th class="num">实时余额</th><th class="num">相比昨天</th><th>切换查看</th></tr></thead><tbody>${bodyRows}${totalRow}</tbody></table></div></section>`;
+  }
   ui.pages.overview = async () => {
     const pickedStores = ui.sid ? [] : ovSelectedIds();
     const qs = new URLSearchParams();
@@ -428,20 +676,39 @@
     } else {
       qs.set("days", String(range));
     }
+    if (costStartDate) qs.set("costStartDate", costStartDate);
+    if (costEndDate) qs.set("costEndDate", costEndDate);
+    if (!ui.sid && ui.isAdmin() && ovAgentId) qs.set("agentId", ovAgentId);
     if (!ui.sid && pickedStores.length) qs.set("stores", pickedStores.join(","));
     const d = await ui.api("overview?" + qs.toString());
     chart = d.trend;
-    const shops = ui.stores.filter((s) => !s.sandbox),
+    const shops = ovScopedFormalStores(),
       scope = ui.store(),
       t = d.today,
       dr = d.dateRange || { startDate: "", endDate: "", days: range },
       per = d.period || { orders: 0, sales: 0, priced: 0 },
+      bal = d.balanceSummary || null,
+      costSum = d.costSummary || null,
+      agentRows = d.agentSummary || null,
       stSum = d.statusSummary || { totalCount: 0, totalAmount: 0, buckets: {} };
+    const balTargetIds = ui.sid ? [] : pickedStores.length ? pickedStores : ovAgentId ? shops.map((s) => s.id) : [];
+    pendingBalSync =
+      bal && bal.needsSync && !(scope && scope.sandbox)
+        ? {
+            key: `${bal.todayDate}:${ovAgentId || "all"}:${ui.sid || pickedStores.join(",") || "all"}`,
+            payload: ui.sid
+              ? { store: ui.sid, force: false }
+              : balTargetIds.length
+                ? { stores: balTargetIds, force: false }
+                : { force: false },
+          }
+        : null;
     const scopeText = ovScopeLabel(shops.length);
     const activeCount = scope ? 1 : pickedStores.length || shops.length;
     const grid =
       stat("区间 FBS 订单", per.orders.toLocaleString(), `${dr.startDate} ~ ${dr.endDate} · 今日 ${t.orders} 单`, "bag", "violet") +
       stat("区间已核价销售额", money(per.sales), `${per.priced} / ${per.orders} 笔已核价 · 今日 ¥${money(t.sales)}`, "wallet", "green", "¥") +
+      stat("区间采购总成本", money((costSum && costSum.totalCost) || 0), `今日 ¥${money((costSum && costSum.todayCost) || 0)} · 已填 ${(costSum && costSum.filledCount) || 0}/${(costSum && costSum.orderCount) || 0} 笔`, "box", "rose", "¥") +
       stat("采购成本预警", d.warnings, `成本占售价 ≥ ${ui.settings.threshold}%（待填 ${d.pending}）`, "alert", "amber") +
       stat(
         "当前统计店铺",
@@ -477,13 +744,18 @@
           `<button type="button" class="${!ovStartDate && !ovEndDate && v === range ? "on" : ""}" data-act="range" data-n="${v}">${label}</button>`,
       )
       .join("");
+    const agentSelectHtml =
+      ui.isAdmin() && !ui.sid && (ui.agents || []).length
+        ? `<label class="field-inline"><span>数据主体</span><select name="ovAgent" data-change="ov-pick-agent"><option value="" ${!ovAgentId ? "selected" : ""}>全部汇总（主工作台 + 代理）</option><option value="main" ${ovAgentId === "main" ? "selected" : ""}>主工作台（自己）</option>${(ui.agents || []).map((a) => `<option value="${e(a.id)}" ${String(ovAgentId) === String(a.id) ? "selected" : ""}>代理 · ${e(a.displayName || a.username)}</option>`).join("")}</select></label>`
+        : "";
     const filterBar = `<form class="toolbar ov-toolbar" data-submit="ov-apply-date">
       <div class="segment">${presetButtons}</div>
       <label class="field-inline"><span>开始</span><input type="date" name="startDate" value="${e(dr.startDate)}"></label>
       <label class="field-inline"><span>结束</span><input type="date" name="endDate" value="${e(dr.endDate)}"></label>
       <button class="btn compact" type="submit">按日期查看</button>
+      ${agentSelectHtml}
       ${!ui.sid ? ui.btn(`多选店铺 (${pickedStores.length ? pickedStores.length + " 家" : "全部"})`, "ov-pick-stores", "store", "compact") : ""}
-      ${pickedStores.length && !ui.sid ? ui.btn("恢复全部店铺", "ov-clear-stores", "", "compact") : ""}
+      ${(pickedStores.length || ovAgentId) && !ui.sid ? ui.btn("恢复全部汇总", "ov-clear-stores", "", "compact") : ""}
     </form>`;
     return (
       ui.heading(
@@ -492,7 +764,10 @@
         ui.can("orders") ? ui.btn("刷新拉取 FBS", "home-sync", "refresh", "primary") : "",
       ) +
       filterBar +
-      `<div class="stats">${grid}</div>` +
+      `<div class="stats stats-5">${grid}</div>` +
+      agentSummaryPanelHtml(agentRows, dr) +
+      balancePanelHtml(bal, scope) +
+      costPanelHtml(costSum, dr, scopeText) +
       ui.panel(
         `近 ${dr.days} 天订单履约状态统计（共 ${Number(stSum.totalCount || 0).toLocaleString()} 单 · 合计 ¥${money(stSum.totalAmount || 0)}）`,
         statusCardsHtml(stSum) + statusByStoreHtml(d.statusByStore || []),
@@ -595,7 +870,7 @@
     return (
       ui.heading(
         "店铺管理",
-        "管理 WB 中国跨境店铺的 API 凭据与权限",
+        "管理中国内地和中国香港注册的 WB 跨境店铺",
         ui.btn("添加店铺", "add-store", "plus", "primary"),
       ) +
       `<form class="toolbar" data-submit="store-search"><label class="search-box">${icon("search")}<input name="q" aria-label="搜索店铺" placeholder="搜索店铺名称" value="${e(storeSearch)}"></label>${ui.btn("搜索", "store-search", "search")}</form>` +
@@ -626,7 +901,7 @@
   ui.actions["add-store"] = () =>
     ui.modal(
       "添加或更新 WB 店铺",
-      `<form class="form" data-submit="save-store"><label>店铺名称<input name="name" maxlength="100" placeholder="可留空，使用 WB 返回的名称"></label><label>所属分组（决定订单写入哪份飞书表）<select name="group"><option value="new">新店铺（主采购表）</option><option value="old">老店铺（老店铺采购表）</option></select></label><label>WB API 令牌<textarea name="token" required autocomplete="off" spellcheck="false" placeholder="粘贴店铺令牌；支持正式店和测试沙盒"></textarea></label><p class="help">同一店铺的新令牌会替换旧令牌。凭据由当前 Windows 用户加密保存。</p><div class="row-actions">${ui.btn("取消", "close")}<button class="btn primary">验证并保存</button></div></form>`,
+      `<form class="form" data-submit="save-store"><label>店铺名称<input name="name" maxlength="100" placeholder="可留空，使用 WB 返回的名称"></label><label>所属分组（决定订单写入哪份飞书表）<select name="group"><option value="new">新店铺（主采购表）</option><option value="old">老店铺（老店铺采购表）</option></select></label><label>WB API 令牌<input type="password" name="token" required autocomplete="off" spellcheck="false" placeholder="粘贴店铺令牌"></label><p class="help">支持中国内地和中国香港的跨境店铺，以及 WB 测试沙盒。更新同一店铺时，新令牌会替换旧令牌。</p><div class="row-actions">${ui.btn("取消", "close")}<button class="btn primary">验证并保存</button></div></form>`,
     );
   ui.actions["save-store"] = async (f) => {
     const b = Object.fromEntries(new FormData(f));
@@ -1199,26 +1474,130 @@
   };
   ui.actions["ov-clear-stores"] = () => {
     ovStores = [];
+    ovAgentId = "";
+    return ui.refresh();
+  };
+  ui.actions["ov-pick-agent"] = (el) => {
+    ovAgentId = el.value || "";
+    ovStores = [];
+    return ui.refresh();
+  };
+  ui.actions["ov-pick-agent-btn"] = (el) => {
+    ovAgentId = el.dataset.agent || "";
+    ovStores = [];
     return ui.refresh();
   };
   ui.actions["ov-focus-store"] = (el) => {
     setShop(el.dataset.store || "");
     return ui.refresh();
   };
+  ui.actions["ov-toggle-balance-detail"] = () => {
+    balShowDetail = !balShowDetail;
+    return ui.refresh();
+  };
+  ui.actions["ov-toggle-cost-view"] = () => {
+    costViewMode = costViewMode === "day" ? "store" : "day";
+    return ui.refresh();
+  };
+  ui.actions["ov-cost-preset"] = (el) => {
+    const mode = el.dataset.mode || "follow";
+    costPreset = mode === "follow" ? "" : mode;
+    if (mode === "follow") {
+      costStartDate = "";
+      costEndDate = "";
+    } else if (mode === "today") {
+      costStartDate = bjDate(0);
+      costEndDate = costStartDate;
+    } else if (mode === "yesterday") {
+      costStartDate = bjDate(-1);
+      costEndDate = costStartDate;
+    } else {
+      const span = Math.max(1, Number(mode) || 7);
+      costEndDate = bjDate(0);
+      costStartDate = bjDate(-(span - 1));
+    }
+    return ui.refresh();
+  };
+  ui.actions["ov-apply-cost-date"] = (form) => {
+    const s = form.elements.costStartDate.value.trim();
+    const en = form.elements.costEndDate.value.trim();
+    if (!s && !en) throw Error("请选择要查看的采购成本日期。");
+    const startVal = s || en;
+    const endVal = en || s;
+    if (startVal > endVal) throw Error("开始日期不能晚于结束日期。");
+    costStartDate = startVal;
+    costEndDate = endVal;
+    costPreset = "custom";
+    return ui.refresh();
+  };
+  ui.actions["ov-cost-reset"] = () => {
+    costStartDate = "";
+    costEndDate = "";
+    costPreset = "";
+    return ui.refresh();
+  };
+  ui.actions["ov-pick-cost-day"] = (el) => {
+    const day = (el.dataset.day || "").trim();
+    if (!day) return;
+    costStartDate = day;
+    costEndDate = day;
+    costPreset = "custom";
+    costViewMode = "store";
+    return ui.refresh();
+  };
+  function ovTargetStoresForAction() {
+    if (ui.sid) return { store: ui.sid };
+    const picked = ovSelectedIds();
+    if (picked.length) return { stores: picked };
+    if (ovAgentId) {
+      const scoped = ovScopedFormalStores().map((s) => s.id);
+      return { stores: scoped, empty: !scoped.length };
+    }
+    return {};
+  }
+  ui.actions["ov-pull-costs"] = async () => {
+    const scopeArg = ovTargetStoresForAction();
+    if (scopeArg.empty) {
+      ui.toast("该主体名下暂无已接入的正式店铺");
+      return;
+    }
+    const jobRes = await ui.api("feishu/costs", scopeArg);
+    await ui.watch(jobRes);
+    await ui.refresh();
+  };
+  ui.actions["ov-refresh-balance"] = async () => {
+    const scopeArg = ovTargetStoresForAction();
+    if (scopeArg.empty) {
+      ui.toast("该主体名下暂无已接入的正式店铺");
+      return;
+    }
+    const payload = { ...scopeArg, force: true };
+    const res = await ui.api("balances/refresh", payload);
+    if (res.updated > 0) {
+      ui.toast(`已刷新 ${res.updated} 家店铺余额` + (res.errors && res.errors.length ? `（${res.errors.length} 家失败）` : ""));
+    } else if (res.skippedCooldown > 0) {
+      ui.toast("店铺余额刚刷新过（WB 限制每店每 60 秒 1 次），已显示最新缓存");
+    } else if (res.errors && res.errors.length) {
+      ui.toast("余额刷新受限：" + (res.errors[0].message || "请稍后重试"), "error");
+    } else {
+      ui.toast("当前范围内暂无可查询余额的正式店铺");
+    }
+    await ui.refresh();
+  };
   ui.actions["ov-pick-stores"] = () => {
-    const formal = ui.stores.filter((s) => !s.sandbox);
+    const formal = ovScopedFormalStores();
     const chosen = new Set(ovSelectedIds());
     const boxes = formal
       .map(
         (s) =>
-          `<label class="check"><input type="checkbox" name="sid" value="${e(s.id)}" ${chosen.has(String(s.id)) ? "checked" : ""}><span>${s.store_group === "old" ? "[老] " : ""}${e(s.name)}</span></label>`,
+          `<label class="check"><input type="checkbox" name="sid" value="${e(s.id)}" ${chosen.has(String(s.id)) ? "checked" : ""}><span>${s.ownerAgentName && !ovAgentId ? `[${e(s.ownerAgentName)}] ` : s.store_group === "old" ? "[老] " : ""}${e(s.name)}</span></label>`,
       )
       .join("");
     ui.modal(
       "选择运营总览查看的店铺（支持单店 / 多店）",
       `<form id="ovStorePickForm" class="form" data-submit="ov-save-stores">
         <div class="row-actions">${ui.btn("全选", "ov-pick-all", "", "compact")}${ui.btn("清空（默认全部）", "ov-pick-none", "", "compact")}</div>
-        <div class="store-pick-box">${boxes}</div>
+        <div class="store-pick-box">${boxes || '<p class="meta">当前主体名下暂无正式店铺</p>'}</div>
         <div class="row-actions">${ui.btn("取消", "close")}<button class="btn primary" type="submit">确定筛选</button></div>
       </form>`,
     );
@@ -1235,20 +1614,22 @@
   };
   ui.actions["ov-save-stores"] = (form) => {
     const picked = Array.from(form.querySelectorAll("input[name=sid]:checked")).map((c) => c.value);
-    ovStores = picked.length === ui.stores.filter((s) => !s.sandbox).length ? [] : picked;
+    ovStores = picked.length === ovScopedFormalStores().length ? [] : picked;
     ui.close();
     return ui.refresh();
   };
   ui.actions["home-sync"] = async () => {
-    const picked = ui.sid ? [] : ovSelectedIds();
+    const scopeArg = ovTargetStoresForAction();
+    if (scopeArg.empty) {
+      ui.toast("该主体名下暂无已接入的正式店铺");
+      return;
+    }
     let syncDays = Math.max(30, Number(range) || 30);
     if (ovStartDate) {
       const diff = Math.ceil((Date.now() - new Date(ovStartDate + "T00:00:00+08:00").getTime()) / 86400000) + 1;
       if (Number.isFinite(diff) && diff > syncDays) syncDays = Math.min(89, diff);
     }
-    const payload = picked.length
-      ? { export: false, stores: picked, days: syncDays }
-      : { export: false, days: syncDays };
+    const payload = scopeArg.stores ? { export: false, stores: scopeArg.stores, days: syncDays } : { export: false, days: syncDays };
     const result = await ui.api("sync", payload);
     try {
       await ui.watch(result);
@@ -1366,6 +1747,15 @@
         drawChart();
         chartObserver = new ResizeObserver(drawChart);
         chartObserver.observe($("#trend"));
+      }
+      if (key === "overview" && pendingBalSync && balAutoSyncKey !== pendingBalSync.key) {
+        const job = pendingBalSync;
+        balAutoSyncKey = job.key;
+        ui.api("balances/refresh", job.payload)
+          .then((res) => {
+            if (res && res.updated > 0 && current === "overview") ui.refresh();
+          })
+          .catch(() => {});
       }
     } catch (ex) {
       if (generation === seq) {
