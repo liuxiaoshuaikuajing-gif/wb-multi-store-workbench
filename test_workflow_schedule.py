@@ -39,30 +39,31 @@ class PurchaseClockTests(unittest.TestCase):
         self.assertEqual(after["purchaseNextRun"], "2026-12-03T08:00:00+08:00")
         self.assertEqual(after["purchaseSince"], first["purchaseSince"])
 
-    def test_missed_slot_catches_up_once_before_next_clock_and_excludes_sandbox(self):
+    def test_missed_slot_waits_for_next_clock_and_keeps_old_cutoff(self):
+        import orders_sync
+
         workflow.save_settings({"schedule_enabled": "1"}, self.activation)
-        called = []
-
-        def inline_job(label, fn, key):
-            called.append(key)
-            fn()
-
         stores = [{"id": "formal", "sandbox": 0}, {"id": "test", "sandbox": 1}]
-        with patch.object(shared, "stores", return_value=stores), patch.object(
-            workflow, "job", inline_job
-        ), patch.object(workflow, "sync", return_value="OK") as sync, patch.object(
-            workflow, "poll_costs"
-        ) as costs:
+        with patch.object(shared, "stores", return_value=stores), \
+             patch.object(workflow, "job", side_effect=lambda label, fn, key: fn()), \
+             patch.object(workflow, "poll_costs") as costs, \
+             patch.object(workflow, "_collect_for_reconcile", return_value={}) as wb, \
+             patch.object(orders_sync, "sync_feishu", return_value={"errors":[]}) as export:
             self.tick_at(self.activation)
-            self.assertNotIn("order-sync", called)
+            wb.assert_not_called()
             costs.assert_called_once_with(["formal"])
             missed = datetime(2026, 12, 2, 7, 0, tzinfo=workflow.CN)
             self.tick_at(missed)
             self.tick_at(missed + timedelta(minutes=1))
-            sync.assert_called_once_with(["formal"], since_created="2026-11-30T09:00:00.000+08:00")
-            self.assertEqual(shared.setting("last_daily_date"), "2026-12-01")
-            self.tick_at(missed.replace(hour=9))
-            self.assertEqual(sync.call_count, 2)
+            export.assert_not_called()
+            self.assertEqual(workflow.purchase_status(missed)["purchaseNextRun"], "2026-12-02T09:00:00+08:00")
+            self.tick_at(missed.replace(hour=9, second=18))
+            self.tick_at(missed.replace(hour=9, second=59))
+            export.assert_called_once_with(store_ids=["formal"], since_created="2026-11-30T09:00:00.000+08:00",
+                                           reconcile=True, agent_id=None)
+            self.assertEqual(shared.setting("last_daily_date"), "2026-12-02")
+            self.assertEqual(workflow.purchase_status(missed.replace(hour=9))["purchaseNextRun"],
+                             "2026-12-03T09:00:00+08:00")
 
     def test_fresh_activation_before_time_schedules_today(self):
         morning = self.activation.replace(hour=7)
@@ -70,53 +71,93 @@ class PurchaseClockTests(unittest.TestCase):
         self.assertEqual(workflow.purchase_status(morning)["purchaseNextRun"], "2026-11-30T09:00:00+08:00")
         self.assertEqual(shared.setting("purchase_since"), "2026-11-29T09:00:00.000+08:00")
 
-    def test_half_hour_repair_respects_first_due_ownership_and_independent_cost_clock(self):
+    def test_only_configured_minute_exports_per_scope_local_and_cost_jobs_never_export(self):
         import orders_sync
 
-        for owner in (None, 7):
+        for owner, at in ((None, "08:00"), (7, "09:00")):
             workflow.save_settings(
-                {"schedule_enabled": "1", "daily_time": "09:00", "cost_interval": "60"},
+                {"schedule_enabled": "1", "daily_time": at, "cost_interval": "30",
+                 "cost_schedule_enabled": "1", "cost_daily_time": "10:00"},
                 self.activation, agent_id=owner,
             )
-        workflow.save_settings({"schedule_enabled": "0"}, self.activation, agent_id=9)
         shops = [
             {"id": "A", "sandbox": 0}, {"id": "B", "sandbox": 0, "owner_agent_id": 7},
             {"id": "C", "sandbox": 0, "owner_agent_id": 9}, {"id": "test", "sandbox": 1},
         ]
         actors = []
         def submit(label, fn, key):
-            if label == "自动查漏飞书采购表":
+            if label == "定时导入飞书 FBS 订单":
                 actors.append(shared.current_actor()["parentId"])
             return fn()
 
-        first = datetime(2026, 12, 1, 9, 0, tzinfo=workflow.CN)
+        first = datetime(2026, 12, 1, 8, 0, tzinfo=workflow.CN)
         with patch.object(shared, "stores", return_value=shops), patch.object(workflow, "job", submit), \
-             patch.object(workflow, "sync"), patch.object(workflow, "poll_costs") as costs, \
-             patch.object(workflow, "_collect_for_reconcile", return_value={}), \
-             patch.object(orders_sync, "reconcile_feishu", create=True,
-                          return_value={"inserted": 2, "moved": 3, "errors": []}) as repair:
+             patch.object(workflow, "poll_costs") as costs, \
+             patch.object(workflow, "_collect_for_reconcile", return_value={}) as collect, \
+             patch.object(orders_sync, "sync_feishu", return_value={"inserted": 2, "moved": 3, "errors": []}) as export:
             self.tick_at(self.activation)
-            repair.assert_not_called()
+            self.tick_at(first - timedelta(seconds=1))
+            export.assert_not_called()
             self.tick_at(first)
+            self.assertEqual(actors, [None])
             self.tick_at(first + timedelta(minutes=30))
+            self.assertEqual(collect.call_count, 2)
+            self.assertEqual(export.call_count, 1)
+            self.assertEqual(collect.call_args.args[0], "A")
+            self.assertFalse(collect.call_args.args[-1])
+            self.tick_at(first + timedelta(hours=1))
             self.assertEqual(actors, [None, 7])
-            self.assertEqual(repair.call_count, 2)
-            self.assertEqual({(tuple(c.args[0]), c.kwargs["agent_id"]) for c in repair.call_args_list},
-                             {(("A",), None), (("B",), 7)})
-            self.assertTrue(all(c.kwargs["since_created"] == "2026-11-30T09:00:00.000+08:00"
-                                for c in repair.call_args_list))
             cost_runs = costs.call_count
-            self.tick_at(first + timedelta(minutes=31))
-            self.assertEqual(repair.call_count, 2)
-            self.assertEqual(costs.call_count, cost_runs)
-            self.tick_at(first + timedelta(minutes=60))
-            self.assertEqual(repair.call_count, 4)
+            for minutes in (61, 75, 90, 120, 480, 950):
+                self.tick_at(first + timedelta(minutes=minutes))
             self.assertGreater(costs.call_count, cost_runs)
+            self.assertEqual(export.call_count, 2)
+            self.assertEqual([(c.kwargs["store_ids"], c.kwargs["agent_id"]) for c in export.call_args_list],
+                             [(["A"], None), (["B"], 7)])
+            self.assertTrue(all(c.kwargs["reconcile"] for c in export.call_args_list))
             status = workflow.purchase_status(first + timedelta(minutes=60), agent_id=7)
             self.assertIn("补单 2", status["purchaseReconcileDetail"])
             self.assertIn("移动 3", status["purchaseReconcileDetail"])
             self.assertTrue(status["purchaseReconcileLastAt"])
             self.assertEqual(workflow.purchase_status(first, agent_id=9)["purchaseReconcileLastAt"], 0)
+
+    def test_failed_import_does_not_replay_after_restart_credential_change_or_half_hour(self):
+        import orders_sync
+
+        now = datetime(2026, 12, 1, 9, 0, tzinfo=workflow.CN)
+        workflow.save_settings(dict(schedule_enabled="1", feishu_recheck="legacy"), self.activation, agent_id=7)
+        with patch.object(shared, "stores", return_value=[{"id":"B","owner_agent_id":7,"sandbox":0}]), \
+             patch.object(workflow, "job", side_effect=lambda label, fn, key: fn()), \
+             patch.object(workflow, "poll_costs"), patch.object(workflow, "_collect_for_reconcile", return_value={}), \
+             patch.object(orders_sync, "sync_feishu", return_value={"inserted":2,"errors":["10014"]}) as export:
+            with self.assertRaisesRegex(ValueError, "10014"):
+                self.tick_at(now)
+            self.assertFalse(shared.setting("last_daily_date", agent_id=7))
+            self.assertEqual(workflow.purchase_status(now, 7)["purchaseNextRun"], "2026-12-02T09:00:00+08:00")
+            shared.set_setting("feishu_recheck", "another", agent_id=7)
+            for seconds in (15, 45, 900, 1800, 3600, 86399):
+                self.tick_at(now + timedelta(seconds=seconds))
+            self.assertEqual(export.call_count, 1)
+            export.return_value = {"errors":[]}
+            self.tick_at(now + timedelta(days=1))
+            self.assertEqual(export.call_count, 2)
+            self.assertEqual(shared.setting("last_daily_date", agent_id=7), "2026-12-02")
+
+    def test_time_change_or_disabling_after_queuing_cancels_the_old_import(self):
+        import orders_sync
+
+        slot = datetime(2026, 12, 1, 9, 0, tzinfo=workflow.CN)
+        workflow.save_settings({"schedule_enabled":"1"}, self.activation)
+        with patch.object(orders_sync, "sync_feishu") as export:
+            workflow.save_settings({"daily_time":"10:00"}, slot)
+            workflow._daily_import(["A"], None, slot)
+            self.assertFalse(shared.setting("last_daily_attempt"))
+            def disable(*args, **kwargs):
+                workflow.save_settings({"schedule_enabled":"0"}, slot.replace(hour=10))
+                return ["A"], 0, 0
+            with patch.object(workflow, "_collect_purchase_orders", side_effect=disable):
+                workflow._daily_import(["A"], None, slot.replace(hour=10))
+            export.assert_not_called()
 
     def test_reconcile_continues_after_store_failure_and_publishes_safe_scoped_result(self):
         import orders_sync
@@ -145,11 +186,28 @@ class PurchaseClockTests(unittest.TestCase):
                 workflow.reconcile_purchase(["BAD"], agent_id=7)
             repair.assert_not_called()
 
+    def test_feishu_backlog_leaves_store_workers_available_without_duplicate_imports(self):
+        workflow.init()
+        queued, completed = [], []
+        with patch.object(workflow.purchase_pool, "submit", side_effect=queued.append), \
+                patch.object(workflow.pool, "submit", side_effect=lambda run: run()):
+            try:
+                for key in ("order-sync", "order-sync-agent-7", "feishu-agent-8"):
+                    workflow.job("飞书任务", lambda k=key: completed.append(k), key)
+                with self.assertRaises(workflow.JobBusy):
+                    workflow.job("重复导入", lambda: None, "order-sync")
+                workflow.job("普通任务", lambda: completed.append("interactive"), "store-action")
+                self.assertEqual(completed, ["interactive"])
+                self.assertEqual(len(queued), 3)
+            finally:
+                for run in queued:
+                    run()
+        self.assertEqual(len(completed), 4)
+
     def test_busy_job_does_not_block_other_tenants_or_cost_schedule(self):
-        now = self.activation + timedelta(days=1)
+        now = (self.activation + timedelta(days=1)).replace(hour=9)
         for owner in (None, 7):
             workflow.save_settings({"schedule_enabled": "1"}, self.activation, agent_id=owner)
-            shared.set_setting("last_daily_date", now.date().isoformat(), agent_id=owner)
         shops = [{"id": "root", "sandbox": 0}, {"id": "agent", "sandbox": 0, "owner_agent_id": 7}]
         busy = ["order-sync"]
         attempts = []
@@ -157,15 +215,18 @@ class PurchaseClockTests(unittest.TestCase):
             if key in busy:
                 raise workflow.JobBusy("已有相同任务")
             attempts.append(key)
+            if key.startswith("order-sync"):
+                fn()
 
-        with patch.object(shared, "stores", return_value=shops), patch.object(workflow, "job", submit):
+        with patch.object(shared, "stores", return_value=shops), patch.object(workflow, "job", submit), \
+             patch.object(workflow, "reconcile_purchase"):
             self.tick_at(now)
             self.assertCountEqual(attempts, ["feishu", "order-sync-agent-7", "feishu-agent-7"])
-            self.assertFalse(shared.setting("last_reconcile_attempt"))
+            self.assertFalse(shared.setting("last_daily_attempt"))
             busy.clear()
             self.tick_at(now + timedelta(seconds=15))
             self.assertEqual(attempts[-1], "order-sync")
-            self.assertTrue(shared.setting("last_reconcile_attempt"))
+            self.assertTrue(shared.setting("last_daily_attempt"))
 
     def test_partial_sort_reports_separators_and_continuation_without_counting_errors(self):
         import orders_sync

@@ -1,4 +1,5 @@
 import concurrent.futures
+from contextvars import ContextVar
 import hashlib
 import secrets
 import threading
@@ -11,15 +12,28 @@ import direct_listing
 
 
 CN = timezone(timedelta(hours=8))
-PURCHASE_RECONCILE_SECONDS = 30 * 60
+LOCAL_ORDER_REFRESH_SECONDS = 30 * 60
 LISTING_SESSION_IDLE_SECONDS = 30 * 60
 pool = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="wb-desk")
+# Book imports share the order sync lock. A retry in each tenant can otherwise
+# occupy every worker, including those needed by interactive store operations.
+purchase_pool = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="wb-purchase")
 lock = threading.Lock()
 active = set()
+_catalog_queues = {}
+_job_id = ContextVar("workbench_job_id", default=None)
+
+
+def current_job_id():
+    return _job_id.get()
 
 
 def init():
+    import catalog_queue
     import discount_daily
+    import catalog_card_verify
+    import catalog_price_sync
+    import catalog_stock_verify
 
     with closing(shared.db()) as c, c:
         c.executescript(
@@ -42,6 +56,10 @@ def init():
         if "direct" not in {r[1] for r in c.execute("PRAGMA table_info(extension_sessions)")}:
             c.execute("ALTER TABLE extension_sessions ADD COLUMN direct INTEGER NOT NULL DEFAULT -1")
         direct_listing.init(c)
+        catalog_card_verify.init(c)
+        catalog_price_sync.init(c)
+        catalog_stock_verify.init(c)
+        catalog_queue.init(c)
         jcols = {r[1] for r in c.execute("PRAGMA table_info(jobs)")}
         for col_name, definition in (
             ("user_id", "INTEGER"),
@@ -63,6 +81,32 @@ class JobBusy(ValueError):
     pass
 
 
+def _catalog_result(db, jid, kind, result):
+    """Recover the durable receipt even when a later cache read failed."""
+    import catalog_card_verify
+    import catalog_price_sync
+    import catalog_stock_verify
+
+    data = result if isinstance(result, dict) else {}
+    if kind in ("批量下架删除商品", "批量恢复上架") and (result is None or data.get("cardCheck")):
+        return catalog_card_verify.outcome(db, jid) or data
+    if kind in ("批量调价", "全店批量调价"):
+        ref = data.get("priceRef")
+        if result is None:
+            row = db.execute("SELECT ref FROM catalog_price_batches WHERE job_id=? LIMIT 1", (jid,)).fetchone()
+            ref = row[0] if row else None
+        if ref:
+            return catalog_price_sync.bind_job(db, ref, jid)
+    if kind == "批量调整仓库库存":
+        ref = data.get("stockReceipt")
+        if result is None:
+            row = db.execute("SELECT receipt FROM catalog_stock_checks WHERE job_id=? LIMIT 1", (jid,)).fetchone()
+            ref = row[0] if row else None
+        if ref:
+            return catalog_stock_verify.bind_job(db, ref, jid)
+    return data
+
+
 def job(kind, fn, key=None):
     key = key or kind
     actor = shared.current_actor()
@@ -73,35 +117,82 @@ def job(kind, fn, key=None):
     uname = str(who.get("username") or "").strip() if who else ""
     aname = (f"{disp} (@{uname})" if (disp and uname and disp != uname) else (disp or uname))[:100]
     aid = uid if role == "agent" else (who.get("parentId") if who else None)
-    with lock:
-        if key in active:
-            raise JobBusy("相同任务正在运行，请查看操作日志。")
-        active.add(key)
-    with closing(shared.db()) as c, c:
-        jid = c.execute(
-            "INSERT INTO jobs(kind,state,detail,created,user_id,actor_name,agent_id) VALUES(?,'进行中','',?,?,?,?)",
-            (kind, int(time.time()), uid, aname, aid),
-        ).lastrowid
+    serial = ((kind == "批量调价" and key.startswith("catalog-prices-")) or
+              (kind == "批量调整仓库库存" and key.startswith("catalog-inventory-")))
 
     def run():
         with shared.actor_context(actor):
+            context = _job_id.set(jid)
+            result = None
             try:
-                detail = str(fn() or "完成")
-                state = "完成"
+                if queued and time.monotonic() - created > 120:
+                    raise ValueError("本次操作排队超过两分钟，未发送至 WB，请刷新数据后重新确认。")
+                if queued and uid:
+                    import auth
+                    sid = key.split("-", 2)[2]
+                    with closing(shared.db()) as c:
+                        user = c.execute("SELECT * FROM users WHERE id=? AND enabled=1", (uid,)).fetchone()
+                        current = auth._public_user(user) if user and auth._parent_enabled(c, user) else None
+                    if (not current or auth.tenant_id(current) != auth.tenant_id(actor)
+                            or current["role"] != role or not auth.has_feature(current, "products")
+                            or not auth.can_access_store(current, sid)):
+                        raise PermissionError("排队期间账号或店铺权限已变更，本次未提交。")
+                result = fn()
+                if isinstance(result, dict) and "detail" in result:
+                    detail, state = str(result["detail"]), result.get("jobState", "完成")
+                else:
+                    detail, state = str(result or "完成"), "完成"
             except Exception as exc:
-                detail, state = shared.short_error(exc), "失败"
+                detail, state = shared.short_error(exc), getattr(exc, "jobState", "失败")
             try:
                 with closing(shared.db()) as cx, cx:
+                    cx.execute("BEGIN IMMEDIATE")
+                    tracking = _catalog_result(cx, jid, kind, result)
+                    if "jobState" in tracking:
+                        detail, state = tracking["detail"], tracking["jobState"]
+                    counts = tracking.get("counts") or {}
+                    checking = state == "待核实" or counts.get("pending") or counts.get("quarantine")
                     cx.execute(
                         "UPDATE jobs SET state=?,detail=?,finished=? WHERE id=?",
-                        (state, detail[:1800], int(time.time()), jid),
+                        (state, detail[:1800], None if checking else int(time.time()), jid),
                     )
-                shared.event(kind, detail[:1200], level="info" if state == "完成" else "error")
+                level = "info" if state == "完成" else "error" if state == "失败" else "warning"
+                shared.event(kind, detail[:1200], level=level)
             finally:
+                _job_id.reset(context)
                 with lock:
-                    active.discard(key)
+                    backlog = _catalog_queues.get(key)
+                    following = backlog.pop(0) if backlog else None
+                    if not following:
+                        active.discard(key)
+                        _catalog_queues.pop(key, None)
+                if following:
+                    pool.submit(following)
 
-    pool.submit(run)
+    # Each waiting action keeps its own actor and receipt. A queued shop must not
+    # consume the shared executor while the preceding WB request is in flight.
+    created = time.monotonic()
+    with lock:
+        queued = key in active
+        if queued:
+            if not serial or key not in _catalog_queues:
+                raise JobBusy("相同任务正在运行，请查看操作日志。")
+            if len(_catalog_queues[key]) >= 12:
+                raise JobBusy("本店排队任务较多，请稍后重试或勾选商品批量操作。")
+        with closing(shared.db()) as c, c:
+            jid = c.execute(
+                "INSERT INTO jobs(kind,state,detail,created,user_id,actor_name,agent_id) VALUES(?,'进行中',?,?,?,?,?)",
+                (kind, "本店前一操作处理中，已排队。" if queued else "", int(time.time()), uid, aname, aid),
+            ).lastrowid
+        if queued:
+            _catalog_queues[key].append(run)
+            return {"jobId": jid, "queued": True}
+        active.add(key)
+        if serial:
+            _catalog_queues[key] = []
+    is_purchase = key in ("order-sync", "feishu") or str(key).startswith(("order-sync-agent-", "feishu-agent-"))
+    executor = purchase_pool if is_purchase else pool
+    executor.submit(run)
     return {"jobId": jid}
 
 
@@ -249,12 +340,25 @@ def track(store_id, code):
         )
 
 
+def _sheet_errors(result):
+    # Manual edits remain visible in the order review list. Failed reads or
+    # writes, invalid row identities and unknown errors must still fail the job.
+    return result.get("sync_errors",result.get("errors")) or []
+
+
+def _review_notice(result):
+    count = result.get("review_count",0)
+    paid = result.get("paid_items_updated",0)
+    return (("已按 1688 实付记录回填 %d 笔商品资料。" % paid) if paid else "") + (
+        ("已保留 %d 笔飞书原值，请在 FBS 订单筛选「飞书待核对」。" % count) if count else "")
+
+
 def feishu_sync(store_ids, since_created=None):
     import orders_sync
 
     d = orders_sync.sync_feishu(store_ids=store_ids, since_created=since_created)
-    if isinstance(d, dict) and d.get("errors"):
-        raise ValueError("飞书同步未全部完成：" + "；".join(map(str, d["errors"]))[:1100])
+    if isinstance(d, dict) and _sheet_errors(d):
+        raise ValueError("飞书同步未全部完成：" + "；".join(map(str, _sheet_errors(d)))[:1100])
     if isinstance(d, dict):
         return (
             "、".join(
@@ -269,7 +373,7 @@ def feishu_sync(store_ids, since_created=None):
                 if key in d
             )
             or "飞书采购表已同步"
-        )
+        ) + ("。" + _review_notice(d) if _review_notice(d) else "")
     return "飞书采购表已同步"
 
 
@@ -307,7 +411,7 @@ def sync(store_ids, export=True, since_created=None, history_days=None, photo_li
     return "；".join(result)
 
 
-def _collect_for_reconcile(sid, now, since_created, agent_id):
+def _collect_for_reconcile(sid, now, since_created, agent_id, daily=False):
     import orders_sync
 
     store = shared.store(sid)
@@ -324,11 +428,11 @@ def _collect_for_reconcile(sid, now, since_created, agent_id):
     days = max(1, (now - max(starts) + orders_sync.DAY - 1) // orders_sync.DAY) if starts else None
     result = orders_sync._result()
     orders_sync._collect(store, now, result, history_days=days)
-    orders_sync.sync_statuses(store, now, days=2)
-    if result["inserted"]:
+    orders_sync.sync_statuses(store, now, days=30 if daily else 2)
+    if daily or result["inserted"]:
         for enrich in (
             lambda: orders_sync.sync_warehouses(store, now),
-            lambda: orders_sync._match_prices(store, now, result, limit=150),
+            lambda: orders_sync._match_prices(store, now, result, limit=-1 if daily else 150),
             lambda: orders_sync._photos(store, result, limit=4),
         ):
             try:
@@ -338,12 +442,8 @@ def _collect_for_reconcile(sid, now, since_created, agent_id):
     return result
 
 
-def reconcile_purchase(store_ids, agent_id=None):
-    import orders_sync
-
-    if shared.setting("schedule_enabled", agent_id=agent_id) != "1":
-        return "采购定时同步已关闭。"
-    since = shared.setting("purchase_since", agent_id=agent_id) or None
+def _collect_purchase_orders(store_ids, agent_id, since, *, daily):
+    """WB -> workbench only. This step must never open or write a Feishu sheet."""
     now = int(time.time())
     ready = []
     wb_errors = 0
@@ -351,7 +451,7 @@ def reconcile_purchase(store_ids, agent_id=None):
     # WB intake writes idempotently by order key. Keep network reads outside the
     # shared Feishu write lock so independent cost polling can continue.
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as intake:
-        tasks = {intake.submit(_collect_for_reconcile, sid, now, since, agent_id): sid
+        tasks = {intake.submit(_collect_for_reconcile, sid, now, since, agent_id, daily): sid
                  for sid in dict.fromkeys(store_ids)}
         for task in concurrent.futures.as_completed(tasks):
             try:
@@ -362,24 +462,49 @@ def reconcile_purchase(store_ids, agent_id=None):
             ready.append(tasks[task])
             if outcome.get("errors"):
                 pending_data += 1
+    return sorted(ready), wb_errors, pending_data
+
+
+def _refresh_local_orders(store_ids, agent_id):
+    if shared.setting("schedule_enabled", agent_id=agent_id) != "1":
+        return "采购定时同步已关闭。"
+    since = shared.setting("purchase_since", agent_id=agent_id) or None
+    ready, errors, pending = _collect_purchase_orders(store_ids, agent_id, since, daily=False)
+    detail = "已刷新工作台 %d 家店铺，%d 家读取失败，%d 家资料待补齐。未导入飞书。" % (len(ready), errors, pending)
+    if errors:
+        raise ValueError(detail)
+    return detail
+
+
+def reconcile_purchase(store_ids, agent_id=None, *, scheduled_for=None):
+    import orders_sync
+
+    if shared.setting("schedule_enabled", agent_id=agent_id) != "1":
+        return "采购定时同步已关闭。"
+    since = shared.setting("purchase_since", agent_id=agent_id) or None
+    ready, wb_errors, pending_data = _collect_purchase_orders(store_ids, agent_id, since, daily=True)
     sheet = {}
     if shared.setting("schedule_enabled", agent_id=agent_id) != "1":
         return "采购定时同步已关闭。"
+    if scheduled_for is not None and (
+            shared.setting("daily_time", agent_id=agent_id) != scheduled_for.strftime("%H:%M")
+            or int(shared.setting("purchase_first_due", "0", agent_id=agent_id) or 0) > scheduled_for.timestamp()):
+        return "定时设置已变更，已取消本次飞书导入。"
     if ready:
         try:
-            sheet = orders_sync.reconcile_feishu(sorted(ready), since_created=since, agent_id=agent_id)
+            sheet = orders_sync.reconcile_feishu(ready, since_created=since, agent_id=agent_id)
         except Exception as exc:
             sheet = {"errors": [str(exc)]}
-    errors = sheet.get("errors") or []
+    errors = _sheet_errors(sheet)
     failed = wb_errors or errors or pending_data
     summary = ["有异常" if failed else "已核对", "补单 %d 笔" % sheet.get("inserted", 0),
                "排序移动 %d 行（已确认 %d 次移动）" % (sheet.get("moved", 0), sheet.get("operations", 0))]
     if sheet.get("blocked"):
         summary.append("%d 处时间倒序由手工行或无法核验的行隔开，已保留原位置" % sheet["blocked"])
     if sheet.get("remaining"):
-        summary.append("排序待续，下轮查漏将继续")
+        summary.append("排序待续，下次导入时继续")
     if wb_errors:
-        summary.append("WB 订单或状态读取失败 %d 家，下轮重试" % wb_errors)
+        summary.append("WB 订单或状态读取失败 %d 家，下次导入时重试" % wb_errors)
     if pending_data:
         summary.append("%d 家店铺的售价、图片或仓库资料待补齐" % pending_data)
     if errors:
@@ -388,10 +513,13 @@ def reconcile_purchase(store_ids, agent_id=None):
             summary.append("飞书鉴权失败（10014），请更新与 App ID 配对的 App Secret")
         elif any("99991672" in str(err) for err in errors):
             summary.append("请在飞书开放平台开通并发布所需权限")
-    detail = "，".join(summary) + "。"
+    detail = "，".join(summary) + "。" + _review_notice(sheet)
     # A sub-account can read shared configuration. Publish counts and fixed
     # messages only, and commit the result and its timestamp together.
-    save_settings({"last_reconcile_at": int(time.time()), "last_reconcile_detail": detail}, agent_id=agent_id)
+    status = {"last_reconcile_at": int(time.time()), "last_reconcile_detail": detail}
+    if scheduled_for is not None and not failed:
+        status["last_daily_date"] = scheduled_for.date().isoformat()
+    save_settings(status, agent_id=agent_id)
     if failed:
         raise ValueError(detail)
     return detail
@@ -427,9 +555,9 @@ def poll_costs(store_ids, agent_id=None):
                 except Exception:
                     pass
     result = orders_sync.poll_costs(store_ids)
-    if result["errors"]:
-        raise ValueError("；".join(result["errors"])[:1100])
-    msg = "已从飞书回读 %s 笔采购成本。" % result["costs_read"]
+    if _sheet_errors(result):
+        raise ValueError("；".join(_sheet_errors(result))[:1100])
+    msg = "已从飞书回读 %s 笔采购成本。" % result["costs_read"] + _review_notice(result)
     if matched:
         msg += "并补齐 %s 笔待核售价。" % matched
     shared.set_setting("last_cost_sync_at", int(time.time()), agent_id=agent_id)
@@ -489,17 +617,36 @@ def save_settings(values, now=None, agent_id=None):
             )
 
 
+def _next_order_import(now, agent_id):
+    """One automatic start per Beijing day, only in the configured minute."""
+    now = now.astimezone(CN)
+    hour, minute = map(int, shared.setting("daily_time", agent_id=agent_id).split(":"))
+    slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    first = int(shared.setting("purchase_first_due", "0", agent_id=agent_id) or 0)
+    attempted = int(shared.setting("last_daily_attempt", "0", agent_id=agent_id) or 0)
+    if (now >= slot + timedelta(minutes=1)
+            or attempted >= now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+            or shared.setting("last_daily_date", agent_id=agent_id) >= slot.date().isoformat()):
+        slot += timedelta(days=1)
+    return max(slot, datetime.fromtimestamp(first, CN))
+
+
+def _daily_import(ids, agent_id, slot):
+    # The per-tenant job key excludes concurrent runs. Persist the attempt
+    # before contacting WB or Feishu so partial writes and restarts cannot replay it.
+    if (shared.setting("schedule_enabled", agent_id=agent_id) != "1"
+            or _next_order_import(slot, agent_id) != slot):
+        return "定时设置已变更或本日已执行，已跳过本次导入。"
+    shared.set_setting("last_daily_attempt", int(slot.timestamp()), agent_id=agent_id)
+    return reconcile_purchase(ids, agent_id, scheduled_for=slot)
+
+
 def purchase_status(now=None, agent_id=None):
     now = now or datetime.now(CN)
     since = shared.setting("purchase_since", agent_id=agent_id)
     purchase_next = ""
     if shared.setting("schedule_enabled", agent_id=agent_id) == "1":
-        boundary = latest_boundary(now, shared.setting("daily_time", agent_id=agent_id))
-        first_due = int(shared.setting("purchase_first_due", "0", agent_id=agent_id) or 0)
-        if shared.setting("last_daily_date", agent_id=agent_id) >= boundary.date().isoformat():
-            boundary += timedelta(days=1)
-        due = max(int(boundary.timestamp()), first_due)
-        purchase_next = datetime.fromtimestamp(due, CN).isoformat(timespec="seconds")
+        purchase_next = _next_order_import(now, agent_id).isoformat(timespec="seconds")
     cost_next = ""
     if shared.setting("cost_schedule_enabled", agent_id=agent_id) == "1":
         c_boundary = latest_boundary(now, shared.setting("cost_daily_time", agent_id=agent_id) or "22:00")
@@ -541,36 +688,22 @@ def _purchase_tick_for_scope(ids, agent_id=None):
 
     if order_on:
         order_job_key = "order-sync" if agent_id is None else f"order-sync-{key_prefix}"
-        boundary = latest_boundary(now, shared.setting("daily_time", agent_id=agent_id))
-        day = boundary.date().isoformat()
-        first_due = int(shared.setting("purchase_first_due", "0", agent_id=agent_id) or 0)
-        daily_date = shared.setting("last_daily_date", agent_id=agent_id)
-        daily_attempt = int(shared.setting("last_daily_attempt", "0", agent_id=agent_id) or 0)
-        daily_queued = False
-        if (
-            epoch >= first_due and daily_date < day and epoch - daily_attempt >= 900
-        ):
-
-            def daily():
-                if shared.setting("schedule_enabled", agent_id=agent_id) != "1":
-                    return "采购定时同步已关闭。"
-                result = sync(ids, since_created=shared.setting("purchase_since", agent_id=agent_id) or None)
-                shared.set_setting("last_daily_date", day, agent_id=agent_id)
-                return result
-
-            daily_queued = _schedule_job("定时导入飞书 FBS 订单", daily, order_job_key)
-            if daily_queued:
-                shared.set_setting("last_daily_attempt", epoch, agent_id=agent_id)
-
-        last_check = int(shared.setting("last_reconcile_attempt", "0", agent_id=agent_id) or 0)
-        last_import = daily_attempt if daily_date == day else 0
-        if (epoch >= first_due and not daily_queued
-                and epoch - max(last_check, last_import) >= PURCHASE_RECONCILE_SECONDS):
-            system_actor = {"role": "system", "parentId": agent_id, "displayName": "飞书自动查漏"}
-            with shared.actor_context(system_actor):
-                queued = _schedule_job("自动查漏飞书采购表", lambda: reconcile_purchase(ids, agent_id), order_job_key)
-            if queued:
-                shared.set_setting("last_reconcile_attempt", epoch, agent_id=agent_id)
+        slot = _next_order_import(now, agent_id)
+        if now >= slot:
+            # A busy key can be tried again in this minute. A started job cannot.
+            _schedule_job("定时导入飞书 FBS 订单", lambda: _daily_import(ids, agent_id, slot), order_job_key)
+        else:
+            # Keep the FBS list fresh without opening Feishu. Do not occupy
+            # the daily import worker immediately before the scheduled time.
+            first = int(shared.setting("purchase_first_due", "0", agent_id=agent_id) or 0)
+            last = int(shared.setting("last_local_order_refresh", agent_id=agent_id)
+                       or shared.setting("last_reconcile_attempt", agent_id=agent_id) or 0)
+            daily = int(shared.setting("last_daily_attempt", "0", agent_id=agent_id) or 0)
+            if (epoch >= first and epoch - max(last, daily) >= LOCAL_ORDER_REFRESH_SECONDS
+                    and slot - now > timedelta(minutes=5)):
+                if _schedule_job("刷新工作台 FBS 订单（仅本地）",
+                                 lambda: _refresh_local_orders(ids, agent_id), order_job_key):
+                    shared.set_setting("last_local_order_refresh", epoch, agent_id=agent_id)
 
     cost_daily_ran = False
     if cost_daily_on:
@@ -616,17 +749,36 @@ def purchase_tick():
         if not s["sandbox"]:
             buckets.setdefault(s.get("owner_agent_id"), []).append(s["id"])
     for aid, ids in buckets.items():
-        _purchase_tick_for_scope(ids, agent_id=aid)
+        with shared.actor_context({"role": "system", "parentId": aid, "displayName": "采购定时任务"}):
+            _purchase_tick_for_scope(ids, agent_id=aid)
 
 
 def tick_loop(stop):
+    import order_profit
+    import catalog_queue
+    import procurement
     import catalog_sync
     import customer_schedule
     import discount_daily
     import wb_finance
     import rights_auto
 
-    while not stop.wait(15):
+    # Only poll due product receipts and listing work on the short cadence.
+    # Heavy full-catalog scans and other scheduled jobs retain their cadence.
+    next_regular = time.monotonic() + 15
+    while not stop.wait(3):
+        try:
+            catalog_queue.tick()
+        except Exception as exc:
+            shared.event("商品批量同步", shared.short_error(exc), level="error")
+        if time.monotonic() < next_regular:
+            try:
+                catalog_sync.receipt_tick()
+                direct_listing.tick()
+            except Exception as exc:
+                shared.event("商品回执", shared.short_error(exc), level="error")
+            continue
+        next_regular = time.monotonic() + 15
         for name, tick in (
             ("线上商品缓存", catalog_sync.tick),
             ("WB 直接上架", direct_listing.tick),
@@ -634,7 +786,9 @@ def tick_loop(stop):
             ("每日前缀折扣", discount_daily.tick),
             ("客服巡视", customer_schedule.tick),
             ("飞书采购同步", purchase_tick),
+            ("1688 付款及物流回查", procurement.tick),
             ("店铺余额快照", wb_finance.tick),
+            ("FBS 利润账单", order_profit.tick),
         ):
             try:
                 tick()

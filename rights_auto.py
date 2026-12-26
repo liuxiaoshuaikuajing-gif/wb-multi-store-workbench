@@ -182,9 +182,11 @@ def _state(db,key,phase,detail,retry=0):
 
 
 def dispose(store,case,nm,check):
+    import catalog_queue
     key = (store["id"],case,nm)
     with wb_ops._withdraw_lock(store["id"], nm):
         check()
+        catalog_queue.stop_pending(store,[nm])
         card = wb_ops._by_id(store,nm)
         in_trash = card is None
         if in_trash:
@@ -197,6 +199,7 @@ def dispose(store,case,nm,check):
                 raise ValueError("已请求归档，暂未在回收站回读到商品，将继续核验。")
             return {"nm":nm,"state":"absent","at":now()}
         sizes = wb_ops._sizes(card)
+        catalog_queue.stop_pending(store,sizes=sizes)
         warehouses = wb_ops._warehouses(store)
         stock_updates = []
         for wid in warehouses:

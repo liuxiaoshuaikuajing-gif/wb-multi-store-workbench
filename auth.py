@@ -16,6 +16,7 @@ PBKDF2_ITERS = 200_000
 FEATURES = (
     ("overview", "运营总览"),
     ("orders", "FBS 订单"),
+    ("purchase_pay", "1688 免密付款（需同时开通 FBS 订单）"),
     ("listings", "商品上架与折扣"),
     ("products", "线上商品管理"),
     ("promotions", "促销活动"),
@@ -58,6 +59,10 @@ def init():
                 footer_text TEXT NOT NULL DEFAULT '',
                 updated INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS user_id_counter(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                last_id INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS user_sessions(
                 digest TEXT PRIMARY KEY,
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -77,6 +82,29 @@ def init():
         ucols = {r["name"] for r in c.execute("PRAGMA table_info(users)")}
         if "parent_id" not in ucols:
             c.execute("ALTER TABLE users ADD COLUMN parent_id INTEGER")
+        if not c.execute("SELECT 1 FROM user_id_counter").fetchone():
+            # Deleted staff and agents can still own historical work. Reserve their IDs on upgrade.
+            last_id = 0
+            for table, fields in (
+                ("users", ("id", "parent_id")),
+                ("events", ("user_id", "agent_id")),
+                ("jobs", ("user_id", "agent_id")),
+                ("stores", ("owner_agent_id",)),
+                ("agent_settings", ("agent_id",)),
+                ("catalog_work_units", ("user_id", "agent_id")),
+            ):
+                columns = {row["name"] for row in c.execute(f"PRAGMA table_info({table})")}
+                for field in fields:
+                    if field in columns:
+                        largest = c.execute(f"SELECT MAX({field}) FROM {table}").fetchone()[0]
+                        last_id = max(last_id, largest or 0)
+            c.execute("INSERT INTO user_id_counter VALUES(1,?)", (last_id,))
+
+
+def _next_user_id(c):
+    c.execute("""UPDATE user_id_counter
+                 SET last_id=MAX(last_id, COALESCE((SELECT MAX(id) FROM users), 0))+1 WHERE singleton=1""")
+    return c.execute("SELECT last_id FROM user_id_counter WHERE singleton=1").fetchone()[0]
 
 
 def is_configured():
@@ -428,9 +456,9 @@ def setup_admin(username, password, display_name=""):
         if c.execute("SELECT 1 FROM users LIMIT 1").fetchone():
             raise ValueError("总账户已初始化，请使用管理员登录后管理账号。")
         uid = c.execute(
-            """INSERT INTO users(username,display_name,role,password_hash,permissions,store_scope,allowed_stores,enabled,created,updated)
-               VALUES(?,?,'admin',?,?,'all','[]',1,?,?)""",
-            (username, display, pw_hash, json.dumps(list(FEATURE_KEYS)), now, now),
+            """INSERT INTO users(id,username,display_name,role,password_hash,permissions,store_scope,allowed_stores,enabled,created,updated)
+               VALUES(?,?,?,'admin',?,?,'all','[]',1,?,?)""",
+            (_next_user_id(c), username, display, pw_hash, json.dumps(list(FEATURE_KEYS)), now, now),
         ).lastrowid
         row = c.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
     shared.event("初始化总账户", username)
@@ -463,6 +491,7 @@ def save_user(data, acting_user_id=None, acting_user=None):
         )
         enabled = 1 if data.get("enabled", True) else 0
         with closing(shared.db()) as c, c:
+            c.execute("BEGIN IMMEDIATE")
             if c.execute("SELECT 1 FROM users WHERE lower(username)=lower(?)", (username,)).fetchone():
                 raise ValueError("用户名已存在。")
             if parent_id is not None:
@@ -486,9 +515,10 @@ def save_user(data, acting_user_id=None, acting_user=None):
                 owned_set = {r[0] for r in owned_rows}
                 allowed = [sid for sid in allowed if sid in owned_set]
             new_id = c.execute(
-                """INSERT INTO users(username,display_name,role,password_hash,permissions,store_scope,allowed_stores,enabled,parent_id,created,updated)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                """INSERT INTO users(id,username,display_name,role,password_hash,permissions,store_scope,allowed_stores,enabled,parent_id,created,updated)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
+                    _next_user_id(c),
                     username,
                     display,
                     role,
@@ -613,6 +643,8 @@ def delete_user(user_id, acting_user_id=None, acting_user=None):
                 raise ValueError("该代理名下仍有活跃店铺，请先移除店铺或改用停用功能。")
             c.execute("DELETE FROM users WHERE parent_id=?", (uid,))
             c.execute("DELETE FROM agent_settings WHERE agent_id=?", (uid,))
+            if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='procurement_accounts'").fetchone():
+                c.execute("DELETE FROM procurement_accounts WHERE owner=?", (uid,))
         c.execute("DELETE FROM users WHERE id=?", (uid,))
     shared.event("删除工作台账号", row["username"])
     return {"ok": True}

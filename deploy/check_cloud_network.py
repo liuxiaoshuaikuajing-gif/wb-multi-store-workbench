@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux cloud server pre-flight check for WB Desk."""
+"""Alibaba Cloud Linux pre-flight check for WB Desk."""
 
 import os
 import shutil

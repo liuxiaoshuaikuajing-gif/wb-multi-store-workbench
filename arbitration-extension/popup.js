@@ -2,7 +2,7 @@
   "use strict";
 
   const $ = (id) => document.getElementById(id);
-  const defaultBase = "http://127.0.0.1:18765";
+  const defaultBase = "https://wb.example.com";
   let connection = null;
   let stores = [];
   let connectionVersion = 0;

@@ -1,6 +1,6 @@
 """Durable store-bound WB card creation and publication."""
 
-from contextlib import closing
+from contextlib import closing, ExitStack
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -17,10 +17,14 @@ import shared
 import wb_ops
 import wb_catalog
 import catalog_cache
+import catalog_queue
 
 
 _worker = threading.Lock()
 _running = 0
+MAX_SHOPS = 12
+_metadata_lock = threading.Lock()
+_metadata = {}
 _rate_lock = threading.Lock()
 CBR_FEED = "https://www.cbr.ru/scripts/XML_daily.asp"
 STAGES = {
@@ -40,6 +44,8 @@ VERIFY_TIMEOUT = 36 * 3600
 QUOTE_TTL = 180
 PRICE_RECHECK = 900
 EMPTY_RECHECK = 8
+AUTH_WAIT = "原店接入已变更，待同主体重新验证授权后继续核对。"
+RESUMABLE = ("card", "media", "read_media", "price", "stock", "read_stock")
 
 
 def init(c):
@@ -49,6 +55,7 @@ def init(c):
         phase TEXT NOT NULL DEFAULT 'prepare', step_at INTEGER NOT NULL, due INTEGER,
         lease TEXT NOT NULL DEFAULT '', lease_until INTEGER NOT NULL DEFAULT 0)""")
     c.execute("CREATE INDEX IF NOT EXISTS direct_listings_due ON direct_listings(due,lease_until)")
+    c.execute("CREATE INDEX IF NOT EXISTS listings_product ON listings(store_id,nm)")
     if "media_ack" not in {r[1] for r in c.execute("PRAGMA table_info(direct_listings)")}:
         c.execute("ALTER TABLE direct_listings ADD COLUMN media_ack INTEGER NOT NULL DEFAULT 0")
     c.execute("""CREATE TABLE IF NOT EXISTS direct_cbr_rate(
@@ -62,9 +69,18 @@ def init(c):
         ("quote_at", "INTEGER NOT NULL DEFAULT 0"),
         ("quote", "TEXT NOT NULL DEFAULT ''"),
         ("empty_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("gather", "INTEGER NOT NULL DEFAULT 0"),
+        ("gather_warehouse", "INTEGER NOT NULL DEFAULT 0"),
+        ("renew_to", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if name not in cols:
             c.execute("ALTER TABLE direct_listings ADD COLUMN " + name + " " + definition)
+    c.execute("""CREATE INDEX IF NOT EXISTS direct_listing_ready ON direct_listings
+        (due,lease_until,phase,quote_at,price_verified) WHERE due IS NOT NULL""")
+    c.execute("""CREATE INDEX IF NOT EXISTS direct_listing_renew ON direct_listings(lease_until)
+                 WHERE renew_to>0""")
+    c.execute("""CREATE INDEX IF NOT EXISTS direct_listing_window ON direct_listings
+        (revision,phase,gather_warehouse,due) WHERE gather>0""")
     c.execute("CREATE TABLE IF NOT EXISTS direct_listing_migrations(version INTEGER PRIMARY KEY)")
     if c.execute("INSERT OR IGNORE INTO direct_listing_migrations VALUES(1)").rowcount:
         c.execute("UPDATE direct_listings SET price_verified=step_at WHERE phase IN ('stock','read_stock')")
@@ -92,7 +108,7 @@ def init(c):
             (now, now),
         )
     limit_cols = {r[1] for r in c.execute("PRAGMA table_info(direct_listing_limits)")}
-    for name in ("last_dispatch", "since_prepare"):
+    for name in ("last_dispatch", "since_prepare", "since_media"):
         if name not in limit_cols:
             c.execute("ALTER TABLE direct_listing_limits ADD COLUMN " + name + " INTEGER NOT NULL DEFAULT 0")
     c.execute("""CREATE TABLE IF NOT EXISTS direct_listing_backoff(
@@ -102,6 +118,66 @@ def init(c):
     )
     if c.execute("SELECT 1 FROM sqlite_master WHERE name='wb_orders' AND type='table'").fetchone():
         c.execute("CREATE INDEX IF NOT EXISTS wb_orders_listing_nm ON wb_orders(store_id,nm_id)")
+
+
+def renew_connection(c, sid, existing):
+    """Called inside verified same-seller, same-owner binding. Never adopt another tenant's jobs."""
+    previous = existing["connection_version"]
+    active = previous - int(existing["removed_at"] is not None)
+    if active < 1:
+        return
+    c.execute("""UPDATE direct_listings SET renew_to=?
+        WHERE (revision=? OR renew_to=?) AND phase IN ('card','media','read_media','price','stock','read_stock')
+        AND barcodes<>'[]' AND id IN (SELECT id FROM listings WHERE store_id=?)
+        AND (due IS NOT NULL OR id IN (SELECT id FROM listings WHERE store_id=? AND detail=?))""",
+        (previous+1,active,active,sid,sid,AUTH_WAIT))
+
+
+def _apply_renewals(c, now):
+    # A request already on the wire owns its original phase until it records a
+    # response or its lease expires. A committed read_stock can never become stock.
+    if not c.execute("SELECT 1 FROM direct_listings WHERE renew_to>0 AND lease_until<=? LIMIT 1",(now,)).fetchone():
+        return
+    c.execute("BEGIN IMMEDIATE")
+    pending = c.execute("""SELECT d.id,d.phase,d.renew_to,d.due,l.detail,s.connection_version
+        FROM direct_listings d JOIN listings l ON l.id=d.id JOIN stores s ON s.id=l.store_id
+        WHERE d.renew_to>0 AND d.lease_until<=? AND s.removed_at IS NULL LIMIT 400""",(now,)).fetchall()
+    for row in pending:
+        phase = row["phase"]
+        if (row["connection_version"] != row["renew_to"]
+                or phase not in RESUMABLE or (row["due"] is None and row["detail"] != AUTH_WAIT)):
+            c.execute("UPDATE direct_listings SET renew_to=0 WHERE id=?", (row["id"],))
+            continue
+        c.execute("""UPDATE direct_listings SET revision=renew_to,renew_to=0,lease='',lease_until=0,
+                     step_at=?,due=?,empty_at=0,quote_at=0,quote='',price_verified=0
+                     WHERE id=?""",(now,now,row["id"]))
+        c.execute("""UPDATE listings SET stage=?,detail=?,updated=?,next_at=? WHERE id=?""",
+                  (STAGES[phase],"原店已重新授权，继续核对 WB 原商品及上架进度。",now,now,row["id"]))
+    c.commit()
+
+
+def _pause_access(job):
+    if job["phase"] in RESUMABLE:
+        _save(job,job["phase"],AUTH_WAIT,None)
+    else:
+        _save(job,"review","创建任务时绑定的店铺凭据已变更或失效，已停止写入。",None)
+
+
+def _bound_store(jobs):
+    first = jobs[0]
+    try:
+        store = shared.store(first["store_id"])
+    except ValueError:
+        with closing(shared.db()) as c:
+            if c.execute("SELECT 1 FROM stores WHERE id=? AND removed_at IS NULL",(first["store_id"],)).fetchone():
+                raise
+        store = None
+    if (store and store["connection_version"] == first["revision"] and not store["sandbox"]
+            and not store["readonly"] and store["scopes"] & 26 == 26 and store["expires"] > time.time()):
+        return store
+    for job in jobs:
+        _pause_access(job)
+    return None
 
 
 def _cbr_quote():
@@ -271,6 +347,20 @@ def _normalize(body):
     }
 
 
+def _window(c, sid, version, phase, wid, units, now):
+    rows = c.execute("""SELECT d.id,d.due,d.gather FROM direct_listings d JOIN listings l ON l.id=d.id
+        WHERE l.store_id=? AND d.revision=? AND d.phase=? AND d.gather_warehouse=? AND d.gather>0
+        AND d.lease='' AND d.due>?""",(sid,version,phase,wid,now)).fetchall()
+    if sum(r["gather"] for r in rows)+units >= (50 if phase=="prepare" else 100):
+        c.executemany("UPDATE direct_listings SET due=? WHERE id=?",[(now,r["id"]) for r in rows])
+        c.executemany("UPDATE listings SET next_at=? WHERE id=?",[(now,r["id"]) for r in rows])
+        return now
+    if rows:
+        return min(r["due"] for r in rows)
+    owner = c.execute("SELECT owner_agent_id FROM stores WHERE id=?",(sid,)).fetchone()[0]
+    return now+catalog_queue.settings(owner)["create" if phase=="prepare" else "initial"]
+
+
 def enqueue(c, store, body):
     item = _normalize(body)
     now = int(time.time())
@@ -298,16 +388,39 @@ def enqueue(c, store, body):
             """INSERT INTO listings(store_id,vendor,stage,detail,created,updated) VALUES(?,?,?,?,?,?)""",
             (store["id"], item["vendor"], STAGES["prepare"], detail, now, now),
         ).lastrowid
+    due = _window(c,store["id"],store["connection_version"],"prepare",0,1,now)
     c.execute(
-        """INSERT INTO direct_listings(id,revision,intent,step_at,due) VALUES(?,?,?,?,?)""",
-        (lid, store["connection_version"], json.dumps(item, ensure_ascii=False), now, now),
+        """INSERT INTO direct_listings(id,revision,intent,step_at,due,gather) VALUES(?,?,?,?,?,1)""",
+        (lid, store["connection_version"], json.dumps(item, ensure_ascii=False), now, due),
     )
+    c.execute("UPDATE listings SET next_at=? WHERE id=?",(due,lid))
     return {"kind": "accepted", "listingId": lid, "message": detail}
 
 
+def _prepare_metadata(store, name, ttl, load):
+    # Only read-only preparation metadata. Stock writes always check the warehouse live.
+    key = (str(shared.DATA), store["id"], store["connection_version"], name)
+    now = time.monotonic()
+    with _metadata_lock:
+        hit = _metadata.get(key)
+        if hit and hit[0] > now:
+            return hit[1]
+    data = load()
+    if data:
+        with _metadata_lock:
+            if len(_metadata) >= 1024:
+                _metadata.pop(next(iter(_metadata)))
+            _metadata[key] = (now + ttl, data)
+    return data
+
+
 def _characteristics(store, item):
-    raw = wb_ops.wb(store, "content", "/content/v2/object/charcs/{}?locale=ru".format(item["subject"]))
-    schema = wb_ops._rows(raw, "data")
+    path = "/content/v2/object/charcs/{}?locale=ru".format(item["subject"])
+    schema = _prepare_metadata(store, path, 1200, lambda: wb_ops._rows(wb_ops.wb(store, "content", path), "data"))
+    # Legacy category schemas expose gross weight twice. Send it only in
+    # dimensions.weightBrutto (kg), retaining net weight and unrelated measurements.
+    schema = [c for c in schema if not re.fullmatch(
+        r"вес(?: товара)? с упаковкой(?:\s*\((?:кг|г)\))?", str(c["name"]).strip().casefold())]
     by_id = {int(c["charcID"]): c for c in schema}
     by_name = {str(c["name"]).strip().casefold(): c for c in schema}
     result = {}
@@ -371,6 +484,12 @@ def _save(
             if blocked:
                 phase, message, delay, hold = "review", blocked, None, False
         due = None if delay is None else now + delay
+        gathering,warehouse = 0,0
+        if phase=="stock" and job["phase"]=="price" and price_verified:
+            item = json.loads(job["intent"])
+            gathering,warehouse = len(item["sizes"]),item["warehouse"]
+            c.execute("BEGIN IMMEDIATE")
+            due = _window(c,job["store_id"],job["revision"],phase,warehouse,gathering,now)
         step_at = job["step_at"] if phase == job["phase"] else now
         stage = (
             STAGES["review"]
@@ -380,7 +499,7 @@ def _save(
         changed = c.execute(
             """UPDATE direct_listings SET phase=?,due=?,step_at=?,barcodes=COALESCE(?,barcodes),
             media_ack=COALESCE(?,media_ack),price_verified=COALESCE(?,price_verified),
-            empty_at=COALESCE(?,empty_at),lease=?,lease_until=? WHERE id=? AND lease=?""",
+            empty_at=COALESCE(?,empty_at),gather=?,gather_warehouse=?,lease=?,lease_until=? WHERE id=? AND lease=?""",
             (
                 phase,
                 due,
@@ -389,6 +508,8 @@ def _save(
                 media_ack,
                 price_verified,
                 empty_at,
+                gathering,
+                warehouse,
                 job["lease"] if hold else "",
                 now + 180 if hold else 0,
                 job["id"],
@@ -439,38 +560,49 @@ def _send(job, store, area, path, method, body, next_phase, rejected_phase, deta
             exc.business = True
             raise exc
     except shared.WBError as exc:
-        if exc.status == 429:
-            delay = max(30, exc.retry_after)
-            _cooldown(
-                store["id"],
-                {"card": "create", "read_media": "media", "read_stock": "stocks"}[next_phase],
-                delay,
-            )
-            _save(job, rejected_phase, "WB 限流，将在 {} 秒后重试。".format(delay), delay)
-        elif next_phase == "read_stock" and _stock_not_accepted(exc, body["stocks"]):
-            _save(
-                job,
-                "stock",
-                "WB 明确未接受本次规格库存，等待仓库同步后重新核验。",
-                max(90, exc.retry_after),
-                empty_at=0,
-            )
-        elif exc.status in (400, 401, 402, 403, 404, 422) or getattr(exc, "business", False):
-            reason = shared.short_error(exc)
-            duplicate = any(
-                s in reason.casefold()
-                for s in ("дубл", "duplicate", "уже сущест", "уникальн", "already exist", "重复", "已存在")
-            )
-            if next_phase == "card" and duplicate:
-                _wait(job, "WB 提示货号或条码重复，将核实该卡是否属于本次提交：" + reason)
-            elif next_phase == "card":
-                _save(job, "rejected", reason, None)
-            else:
-                _save(job, next_phase, "WB 未确认提交，可回查实际结果：" + reason, None)
-        else:
-            _wait(job, detail + "；请求结果待回读：" + shared.short_error(exc))
+        _rejection(job,store,exc,next_phase,rejected_phase,body,detail)
         return
-    _save(job, next_phase, detail, 15, media_ack=1 if next_phase == "read_media" else None)
+    _save(job, next_phase, detail, 5 if next_phase == "read_stock" else 15,
+          media_ack=1 if next_phase == "read_media" else None)
+
+
+def _rejection(job,store,exc,next_phase,rejected_phase,body,detail):
+    if exc.status == 429:
+        delay = max(30, exc.retry_after)
+        _cooldown(
+            store["id"],
+            {"card": "create", "read_media": "media", "read_stock": "stocks"}[next_phase],
+            delay,
+        )
+        _save(job, rejected_phase, "WB 限流，将在 {} 秒后重试。".format(delay), delay)
+    elif (next_phase == "card" and exc.status == 400
+          and "used up your daily limit" in str(exc).casefold()):
+        # WB explicitly refused creation. Don't burn the remaining import on the same daily cap.
+        delay = max(3600, exc.retry_after)
+        _cooldown(store["id"], "create", delay)
+        _save(job, "prepare", "WB 今日建卡额度已用完，已暂停建卡，后续自动重试。", delay)
+    elif next_phase == "read_stock" and _stock_not_accepted(exc, body["stocks"]):
+        _save(
+            job,
+            "stock",
+            "WB 明确未接受本次规格库存，等待仓库同步后重新核验。",
+            max(90, exc.retry_after),
+            empty_at=0,
+        )
+    elif exc.status in (400, 401, 402, 403, 404, 422) or getattr(exc, "business", False):
+        reason = shared.short_error(exc)
+        duplicate = any(
+            s in reason.casefold()
+            for s in ("дубл", "duplicate", "уже сущест", "уникальн", "already exist", "重复", "已存在")
+        )
+        if next_phase == "card" and duplicate:
+            _wait(job, "WB 提示货号或条码重复，将核实该卡是否属于本次提交：" + reason)
+        elif next_phase == "card":
+            _save(job, "rejected", reason, None)
+        else:
+            _save(job, next_phase, "WB 未确认提交，可回查实际结果：" + reason, None)
+    else:
+        _wait(job, detail + "；请求结果待回读：" + shared.short_error(exc))
 
 
 def _stock_not_accepted(exc, stocks):
@@ -519,9 +651,10 @@ def _draft_error(store, vendor, since):
         cursor = {"limit": 100, "updatedAt": marker[0], "batchUUID": marker[1]}
 
 
-def _prepare(job, store, item):
+def _check_create(job, store, item):
     job["bucket"] = "warehouse"
-    if item["warehouse"] not in {w["id"] for w in warehouses(store)}:
+    available = _prepare_metadata(store, "warehouses", 60, lambda: warehouses(store))
+    if item["warehouse"] not in {w["id"] for w in available}:
         _save(job, "rejected", "所选仓库已移除或已停止接受 FBS 库存。", None)
         return
     job["bucket"] = "cards"
@@ -537,7 +670,10 @@ def _prepare(job, store, item):
             )
             return
     job["bucket"] = "subject"
-    characteristics = _characteristics(store, item)
+    return _characteristics(store, item)
+
+
+def _reserve_slot(store):
     # WB's listing creation bucket is limited per seller. Reserve a slot on disk so
     # retries, restarts and other processes cannot burst creates from a large Excel file.
     now = int(time.time())
@@ -547,7 +683,14 @@ def _prepare(job, store, item):
             ON CONFLICT(store_id) DO UPDATE SET next_create=excluded.next_create WHERE next_create<=?""",
             (store["id"], now + 7, now),
         ).rowcount
-    if not reserved:
+    return reserved
+
+
+def _prepare(job, store, item):
+    characteristics = _check_create(job,store,item)
+    if characteristics is None:
+        return
+    if not _reserve_slot(store):
         _save(job, "prepare", "等待 WB 店铺建卡接口的下一个可用时段。", 7)
         return
     job["bucket"] = "barcode"
@@ -614,14 +757,17 @@ def _batch_price(job, store, nm):
     with closing(shared.db()) as c:
         peers = c.execute(
             """SELECT d.id,l.nm FROM direct_listings d JOIN listings l ON l.id=d.id
-            WHERE l.store_id=? AND d.revision=? AND d.phase IN ('price','stock') AND d.due IS NOT NULL
-              AND l.nm IS NOT NULL AND d.quote_at<=? ORDER BY d.due,d.id LIMIT 299""",
+            WHERE l.store_id=? AND d.revision=? AND d.phase IN ('price','stock','read_media') AND d.due IS NOT NULL
+              AND l.nm IS NOT NULL AND d.quote_at<=? ORDER BY d.phase='read_media',d.due,d.id LIMIT 999""",
             (store["id"], job["revision"], now - QUOTE_TTL),
         ).fetchall()
     jobs = {r["id"]: r["nm"] for r in peers}
     jobs[job["id"]] = nm
     ids = list(dict.fromkeys(jobs.values()))
     rows = wb_catalog._price_request(store, "/api/v2/list/goods/filter", "POST", {"nmList": ids})
+    wanted = set(ids)
+    catalog_cache.put(store["id"], "price",
+                      {r["nmID"]: wb_catalog._row_price_info(r) for r in rows if r.get("nmID") in wanted}, now)
     quotes = {
         r["nmID"]: {
             "currencyIsoCode4217": r.get("currencyIsoCode4217"),
@@ -633,7 +779,7 @@ def _batch_price(job, store, nm):
     with closing(shared.db()) as c, c:
         c.executemany(
             """UPDATE direct_listings SET quote=?,quote_at=? WHERE id=? AND revision=? AND quote_at<=?
-            AND phase IN ('price','stock')""",
+            AND phase IN ('price','stock','read_media')""",
             [(json.dumps(quotes.get(n)), now, lid, job["revision"], now) for lid, n in jobs.items()],
         )
     return quotes.get(nm)
@@ -680,6 +826,10 @@ def _verified_price(job, store, item, nm, sizes):
 
 
 def _stock_fence(c, sid, nm, wid, check_orders):
+    if c.execute("""SELECT 1 FROM catalog_queue q
+            WHERE q.store_id=? AND q.nm=? AND q.kind='stock' AND q.warehouse=? AND
+            q.state IN ('waiting','dispatch','checking','ok','skip') LIMIT 1""",(sid,nm,wid)).fetchone():
+        return "该仓已有人工库存操作，停止自动初始化，请核实实际库存。"
     manual = c.execute(
         "SELECT 1 FROM rights_cases WHERE store_id=? AND nm_id=? LIMIT 1", (sid, nm)
     ).fetchone()
@@ -703,7 +853,7 @@ def _stock_fence(c, sid, nm, wid, check_orders):
     return ""
 
 
-def _stock_step(job, store, item):
+def _stock_step(job, store, item, collect=None):
     nm = job["nm"]
     wid = item["warehouse"]
     with wb_ops._withdraw_lock(store["id"], nm):
@@ -740,74 +890,91 @@ def _stock_step(job, store, item):
                 if not _verified_price(job, store, item, nm, sizes):
                     return
                 _save(job, "stock", "已重新核实规格价格，正在确认目标仓库存。", hold=True, price_verified=now)
-        job["bucket"] = "warehouse"
-        if wid not in {w["id"] for w in warehouses(store)}:
-            _save(job, "review", "所选 FBS 仓库已不可用。", None)
-            return
-        job["bucket"] = "stocks"
-        stock_observed = int(time.time())
-        quantities = _inventory(store, wid, sizes)
-        target = item["stock"]
-        if len(quantities) == len(sizes) and all(quantities[s] == target for s in sizes):
-            detail = "已核实 WB 商品卡、媒体、各规格人民币原价，以及所选 FBS 仓各规格库存 {}。".format(target)
-            try:
-                with closing(shared.db()) as c:
-                    catalog_ready = (
-                        c.execute("""SELECT count(*) FROM sqlite_master WHERE type='table'
-                        AND name IN ('catalog_cards','catalog_readings','catalog_sync')""").fetchone()[0]
-                        == 3
-                    )
-                if catalog_ready:
-                    catalog_cache.remember(store["id"], [active], False, card_observed)
-                    catalog_cache.put(store["id"], "stock:" + str(wid), quantities, stock_observed)
-            except sqlite3.Error as exc:
-                detail += " 商品页缓存暂未同步：" + shared.short_error(exc)
-            _save(
-                job,
-                "done",
-                detail,
-                None,
-            )
-        elif job["phase"] == "read_stock":
-            _wait(job, "已发送初始化库存，正在逐规格回读；WB 返回库存尚未与提交值一致。")
-        elif any(quantities.values()):
-            _save(job, "review", "该仓已有不同的非零库存，已停止初始化。", None)
-        elif quantities and len(quantities) != len(sizes):
-            _save(job, "stock", "WB 仅返回部分规格，暂缓首次入仓，等待完整数据。", 90, empty_at=0)
-        elif not quantities and (not job["empty_at"] or int(time.time()) - job["empty_at"] < EMPTY_RECHECK):
-            _save(
-                job,
-                "stock",
-                "本次新卡在目标仓尚无库存记录，正在二次确认后首次入仓。",
-                EMPTY_RECHECK,
-                empty_at=job["empty_at"] or int(time.time()),
-            )
+        if collect is not None:
+            collect.append((job,item,active,sizes,card_observed))
         else:
-            _send(
-                job,
-                store,
-                "marketplace",
-                "/api/v3/stocks/{}".format(wid),
-                "PUT",
-                {"stocks": [{"chrtId": s, "amount": target} for s in sizes]},
-                "read_stock",
-                "stock",
-                "已提交 FBS 库存，等待逐规格回读。",
-                stock_guard=item,
-            )
+            _check_warehouse(store, job, item, active, sizes, card_observed)
+
+
+@wb_ops.inventory_operation
+def _check_warehouse(store, job, item, active, sizes, card_observed, combined=None):
+    wid = item["warehouse"]
+    job["bucket"] = "warehouse"
+    if combined is None and wid not in {w["id"] for w in warehouses(store)}:
+        _save(job, "review", "所选 FBS 仓库已不可用。", None)
+        return
+    job["bucket"] = "stocks"
+    stock_observed = int(time.time())
+    quantities = _inventory(store, wid, sizes) if combined is None else {
+        s:combined[0][s] for s in sizes if s in combined[0]}
+    target = item["stock"]
+    if len(quantities) == len(sizes) and all(quantities[s] == target for s in sizes):
+        detail = "已核实 WB 商品卡、媒体、各规格人民币原价，以及所选 FBS 仓各规格库存 {}。".format(target)
+        try:
+            with closing(shared.db()) as c:
+                catalog_ready = (
+                    c.execute("""SELECT count(*) FROM sqlite_master WHERE type='table'
+                    AND name IN ('catalog_cards','catalog_readings','catalog_sync')""").fetchone()[0]
+                    == 3
+                )
+            if catalog_ready:
+                catalog_cache.remember(store["id"], [active], False, card_observed)
+                catalog_cache.put(store["id"], "stock:" + str(wid), quantities, stock_observed)
+        except sqlite3.Error as exc:
+            detail += " 商品页缓存暂未同步：" + shared.short_error(exc)
+        _save(
+            job,
+            "done",
+            detail,
+            None,
+        )
+    elif job["phase"] == "read_stock":
+        requested = {s: target for s in sizes}
+        _wait(job, "已提交库存，仅回查，不重复写入。" + wb_ops._stock_difference(requested, quantities), 15)
+    elif any(quantities.values()):
+        _save(job, "review", "该仓已有不同的非零库存，已停止初始化。", None)
+    elif quantities and len(quantities) != len(sizes):
+        _save(job, "stock", "WB 仅返回部分规格，暂缓首次入仓，等待完整数据。", 90, empty_at=0)
+    elif not quantities and (not job["empty_at"] or int(time.time()) - job["empty_at"] < EMPTY_RECHECK):
+        _save(
+            job,
+            "stock",
+            "本次新卡在目标仓尚无库存记录，正在二次确认后首次入仓。",
+            EMPTY_RECHECK,
+            empty_at=job["empty_at"] or int(time.time()),
+        )
+    else:
+        with closing(shared.db()) as c:
+            # Never overwrite a manual change, including a deliberate zero.
+            manual = c.execute("""SELECT 1 FROM catalog_stock_checks h
+                JOIN catalog_stock_targets t ON t.receipt=h.receipt
+                WHERE h.store_id=? AND h.warehouse=? AND t.sent=1 AND t.state<>'refused'
+                AND t.cid IN (""" + ",".join("?" for _ in sizes) + ") LIMIT 1",
+                (store["id"], wid, *sizes)).fetchone()
+        if manual or catalog_cache.protected_stock_rows(store["id"],wid,sizes):
+            _save(job, "review", "所选规格已有库存或人工操作记录，已停止首次入仓，请按 WB 实际库存核对。", None)
+            return
+        if combined is not None:
+            combined[1].append((job,item,sizes))
+            return
+        _send(
+            job,
+            store,
+            "marketplace",
+            "/api/v3/stocks/{}".format(wid),
+            "PUT",
+            {"stocks": [{"chrtId": s, "amount": target} for s in sizes]},
+            "read_stock",
+            "stock",
+            "已提交 FBS 库存，等待逐规格回读。",
+            stock_guard=item,
+        )
 
 
 def _step(job):
     item = json.loads(job["intent"])
-    store = shared.store(job["store_id"])
-    if (
-        store["connection_version"] != job["revision"]
-        or store["sandbox"]
-        or store["readonly"]
-        or store["scopes"] & 26 != 26
-        or store["expires"] <= time.time()
-    ):
-        _save(job, "review", "创建任务时绑定的店铺凭据已变更或失效，已停止写入。", None)
+    store = _bound_store([job])
+    if not store:
         return
     phase = job["phase"]
     if phase == "prepare":
@@ -843,14 +1010,20 @@ def _step(job):
             exact = all(url in p.values() for p, url in zip(card["photos"], item["media"]))
             exact = exact and (not item["video"] or card.get("video") == item["media"][-1])
             if job["media_ack"] or exact:
-                _save(job, "price", "已回读媒体数量，等待 WB 返回各规格原价。")
+                # Reuse this live, barcode-verified card in the scheduler. Stock
+                # dispatch still checks the active card and media again.
+                handoff = job.get("batch",False)
+                _save(job, "price", "已回读媒体数量，等待 WB 返回各规格原价。",hold=handoff)
+                if handoff and _verified_price(job,store,item,nm,sizes):
+                    _save(job,"stock","已核实媒体及规格原价，准备初始化原仓库存。",price_verified=int(time.time()))
             else:
                 _save(job, "read_media", "媒体请求缺少成功回执，WB 已转换的媒体地址无法匹配本次提交。", None)
         elif phase == "read_media":
             _wait(
                 job,
-                "已提交媒体，等待 WB 处理 {} 张图片{}。".format(
-                    item["photos"], "和视频" if item["video"] else ""
+                "WB 已回读图片 {}/{} 张{}，等待媒体处理完成。".format(
+                    len(card.get("photos") or []), item["photos"],
+                    ("，视频已返回" if card.get("video") else "，视频未返回") if item["video"] else ""
                 ),
             )
         elif card.get("photos") or card.get("video"):
@@ -876,16 +1049,179 @@ def _step(job):
         )
 
 
-def run_one():
+def queue_status(store):
+    """Report only this connection's outstanding steps, without sending any WB requests."""
+    sid = store["id"]
+    now = int(time.time())
+    with closing(shared.db()) as c:
+        counts = dict(c.execute("""SELECT d.phase,count(*) FROM listings l JOIN direct_listings d ON l.id=d.id
+            WHERE l.store_id=? AND d.revision=? AND d.due IS NOT NULL GROUP BY d.phase""",
+            (sid, store["connection_version"])))
+        waits = dict(c.execute("""SELECT bucket,retry_at FROM direct_listing_backoff
+            WHERE store_id=? AND retry_at>?""", (sid, now)))
+        review = c.execute("""SELECT count(*) FROM listings l JOIN direct_listings d ON l.id=d.id
+            WHERE l.store_id=? AND d.revision=? AND l.stage='待复核'""", (sid,store["connection_version"])).fetchone()[0]
+    return {"serverTime": now, "counts": counts, "waits": waits, "review": review}
+
+
+def _send_group(store, entries, wid=None):
+    # Reserve each item's readback before a single network write. Ambiguous results stay read-only.
+    creating = wid is None
+    area,path,method = (("content","/content/v2/cards/upload","POST") if creating else
+                        ("marketplace","/api/v3/stocks/{}".format(wid),"PUT"))
+    phase,prior = ("card","prepare") if creating else ("read_stock","stock")
+    detail = "已合批提交建卡，等待核对货号及条码。" if creating else "已合批提交首次入仓，等待逐规格回读。"
+    armed,values = [],[]
+    for job,payload,guard in entries:
+        if _save(job,phase,detail,delay=30,hold=True,**guard):
+            armed.append((job,payload))
+            values.extend(payload)
+    if not armed:
+        return
+    body = values if creating else {"stocks":values}
+    try:
+        reply = wb_ops.wb(store,area,path,method=method,body=body,retry_rate=False)
+        if isinstance(reply,dict) and reply.get("error") is True:
+            raise shared.WBError(reply.get("errorText") or reply.get("message") or "WB 返回业务错误",business=True)
+    except shared.WBError as exc:
+        for job,payload in armed:
+            if creating and exc.business and len(armed)>1 and exc.status!=429 and "used up your daily limit" not in str(exc).casefold():
+                _wait(job,"WB 返回批次异常，按货号及新条码分别核验。"+shared.short_error(exc))
+            else:
+                _rejection(job,store,exc,phase,prior,body,detail)
+        return
+    for job,_ in armed:
+        _save(job,phase,detail,15 if creating else 5)
+
+
+def _create_group(store, ready):
+    if not _reserve_slot(store):
+        for job,_,_ in ready:
+            _save(job,"prepare","等待下一批建卡。",7)
+        return
+    count = sum(len(item["sizes"]) for _,item,_ in ready)
+    for job,_,_ in ready:
+        job["bucket"] = "barcode"
+    response = wb_ops.wb(store,"content","/content/v2/barcodes",method="POST",body={"count":count},retry_rate=False)
+    codes = wb_ops._rows(response,"data")
+    if len(codes)!=count or any(not isinstance(c,str) or not c for c in codes) or len(set(codes))!=count:
+        raise ValueError("本批条码缺失或重复，未发送建卡请求。")
+    pos,total,entries = 0,0,[]
+    for job,item,attrs in ready:
+        group = codes[pos:pos+len(item["sizes"])]
+        pos += len(group)
+        sizes = [dict(size,skus=[code]) for size,code in zip(item["sizes"],group)]
+        variant = {k:item[k] for k in ("title","description","dimensions")}
+        variant.update(vendorCode=item["vendor"],sizes=sizes,characteristics=attrs)
+        payload = [{"subjectID":item["subject"],"variants":[variant]}]
+        total += len(json.dumps(payload).encode()) + 2
+        if total>9_900_000:
+            if not entries:
+                _save(job,"rejected","单商品建卡请求超过体积限制，请减少商品属性。",None)
+            break
+        entries.append((job,payload,{"barcodes":group}))
+    if entries:
+        _send_group(store,entries)
+
+
+def _warehouse_group(store,ready):
+    wid = ready[0][1]["warehouse"]
+    for job,*_ in ready:
+        job["bucket"] = "warehouse"
+    if wid not in {w["id"] for w in warehouses(store)}:
+        for job,*_ in ready:
+            _save(job,"review","所选 FBS 仓库已不可用。",None)
+        return
+    ids = [cid for _,_,_,sizes,_ in ready for cid in sizes]
+    if len(set(ids))!=len(ids):
+        raise ValueError("商品之间出现相同的规格编号，已暂停写入。")
+    with ExitStack() as stack:
+        for job,*_ in ready:
+            job["bucket"] = "stocks"
+            stack.enter_context(wb_ops._withdraw_lock(store["id"],job["nm"]))
+        readings = _inventory(store,wid,ids)
+        requests = []
+        for entry in ready:
+            _check_warehouse(store,*entry,combined=(readings,requests))
+        if requests:
+            _send_group(store,[(job,[{"chrtId":cid,"amount":item["stock"]} for cid in sizes],
+                                {"stock_guard":item}) for job,item,sizes in requests],wid)
+
+
+def _bulk(jobs,lease):
+    sid = jobs[0]["store_id"]
+    creating = jobs[0]["phase"]=="prepare"
+    started = time.monotonic()
+    ready = []
+    try:
+        store = _bound_store(jobs)
+        if not store:
+            return
+        for job in jobs:
+            # Yield to urgent writes and other shop phases when individual WB lookups run slowly.
+            if time.monotonic()-started>25:
+                break
+            item = json.loads(job["intent"])
+            try:
+                if creating:
+                    attrs = _check_create(job,store,item)
+                    if attrs is not None:
+                        ready.append((job,item,attrs))
+                else:
+                    _stock_step(job,store,item,ready)
+            except shared.WBError as exc:
+                if exc.status==429:
+                    _cooldown(sid,job.get("bucket","cards"),max(60,exc.retry_after))
+                    _wait(job,shared.short_error(exc),max(60,exc.retry_after))
+                    break
+                _wait(job,shared.short_error(exc),60)
+            except ValueError as exc:
+                if creating and job.get("bucket")=="subject":
+                    _save(job,"rejected",shared.short_error(exc),None)
+                else:
+                    _wait(job,shared.short_error(exc),60)
+        if not ready:
+            return
+        with closing(shared.db()) as db:
+            if not db.execute("""SELECT 1 FROM stores WHERE id=? AND removed_at IS NULL AND connection_version=?
+                                 AND readonly=0 AND expires>?""",(sid,store["connection_version"],int(time.time()))).fetchone():
+                return
+        if creating:
+            _create_group(store,ready)
+        else:
+            _warehouse_group(store,ready)
+    except Exception as exc:
+        delay = max(60,getattr(exc,"retry_after",0))
+        if getattr(exc,"status",0)==429:
+            _cooldown(sid,(ready[0][0] if ready else jobs[0]).get("bucket","cards"),delay)
+        for job in jobs:
+            try:
+                _wait(job,shared.short_error(exc),delay)
+            except LeaseLost:
+                pass
+    finally:
+        with closing(shared.db()) as db,db:
+            db.execute("UPDATE direct_listings SET lease='',lease_until=0 WHERE lease=?",(lease,))
+
+
+def run_one(batch=False):
     now = int(time.time())
     lease = secrets.token_hex(16)
     with closing(shared.db()) as c, c:
         c.execute("BEGIN IMMEDIATE")
         selected = c.execute(
-            """SELECT d.id FROM direct_listings d JOIN listings l ON l.id=d.id
+            """WITH backed_up AS (
+                SELECT l.store_id FROM direct_listings d INDEXED BY direct_listing_ready
+                CROSS JOIN listings l ON l.id=d.id
+                WHERE d.due IS NOT NULL AND d.phase IN ('media','read_media','price','stock','read_stock')
+                GROUP BY l.store_id HAVING count(*)>=40
+            )
+            SELECT d.id FROM direct_listings d INDEXED BY direct_listing_ready CROSS JOIN listings l ON l.id=d.id
             LEFT JOIN direct_listing_limits x ON x.store_id=l.store_id
             WHERE d.due<=:now AND d.lease_until<=:now AND COALESCE(x.retry_at,0)<=:now
-              AND (d.phase<>'prepare' OR COALESCE(x.next_create,0)<=:now)
+              AND (d.phase<>'prepare' OR (COALESCE(x.next_create,0)<=:now AND l.store_id NOT IN
+                   (SELECT store_id FROM backed_up WHERE store_id IN (SELECT store_id FROM direct_listing_backoff
+                    WHERE bucket='media' AND retry_at>:now))))
               AND l.store_id NOT IN (SELECT o.store_id FROM direct_listings busy JOIN listings o ON o.id=busy.id
                                    WHERE busy.lease_until>0 AND busy.lease_until>:now)
               AND NOT EXISTS(SELECT 1 FROM direct_listing_backoff b WHERE b.store_id=l.store_id AND b.retry_at>:now AND (
@@ -896,7 +1232,12 @@ def run_one():
                   OR (b.bucket='prices' AND d.quote_at<=:quote_cutoff
                       AND (d.phase='price' OR (d.phase='stock' AND d.price_verified<=:verified_cutoff)))))
             ORDER BY COALESCE(x.last_dispatch,0),
-              CASE WHEN COALESCE(x.since_prepare,0)>=4 THEN (d.phase<>'prepare') ELSE (d.phase='prepare') END,
+              CASE WHEN d.phase IN ('read_stock','stock') THEN 0
+                   WHEN d.phase='media' AND COALESCE(x.since_media,0)>=2 THEN 1
+                   WHEN d.phase='prepare' AND COALESCE(x.since_prepare,0)>=4
+                        AND l.store_id NOT IN (SELECT store_id FROM backed_up) THEN 1
+                   WHEN d.phase IN ('price','read_media') THEN 2
+                   WHEN d.phase='prepare' THEN 4 ELSE 3 END,
               d.due,d.id LIMIT 1""",
             {"now": now, "quote_cutoff": now - QUOTE_TTL, "verified_cutoff": now - PRICE_RECHECK},
         ).fetchone()
@@ -908,16 +1249,40 @@ def run_one():
             (selected["id"],),
         ).fetchone()
         c.execute(
-            """INSERT INTO direct_listing_limits(store_id,last_dispatch,since_prepare)
-            VALUES(?,(SELECT COALESCE(MAX(last_dispatch),0)+1 FROM direct_listing_limits),?)
+            """INSERT INTO direct_listing_limits(store_id,last_dispatch,since_prepare,since_media)
+            VALUES(?,(SELECT COALESCE(MAX(last_dispatch),0)+1 FROM direct_listing_limits),?,?)
             ON CONFLICT(store_id) DO UPDATE SET last_dispatch=excluded.last_dispatch,
+              since_media=CASE WHEN excluded.since_media=0 THEN 0 ELSE min(2,since_media+1) END,
               since_prepare=CASE WHEN excluded.since_prepare=0 THEN 0 ELSE min(4,since_prepare+1) END""",
-            (row["store_id"], int(row["phase"] != "prepare")),
+            (row["store_id"], int(row["phase"] != "prepare"),int(row["phase"] != "media")),
         )
         c.execute(
             "UPDATE direct_listings SET lease=?,lease_until=? WHERE id=?", (lease, now + 180, row["id"])
         )
-    job = dict(row, lease=lease)
+        peers = []
+        if batch and row["phase"] in ("prepare","stock","read_stock"):
+            create = row["phase"]=="prepare"
+            first = json.loads(row["intent"])
+            units = len(first["sizes"])
+            for other in c.execute("""SELECT d.*,l.store_id,l.nm FROM direct_listings d JOIN listings l ON l.id=d.id
+                    WHERE l.store_id=? AND d.revision=? AND d.due<=? AND d.lease_until<=? AND d.phase=?
+                    ORDER BY d.due,d.id LIMIT ?""",
+                    (row["store_id"],row["revision"],now,now,row["phase"],49 if create else 300)):
+                product = json.loads(other["intent"])
+                if not create and product["warehouse"]!=first["warehouse"]:
+                    continue
+                units += len(product["sizes"])
+                if units>1000:
+                    break
+                peers.append(dict(other,lease=lease))
+                if not create and units>=100:
+                    break
+            c.executemany("UPDATE direct_listings SET lease=?,lease_until=? WHERE id=?",
+                          [(lease,now+180,p["id"]) for p in peers])
+    job = dict(row, lease=lease, batch=batch)
+    if peers:
+        _bulk([job]+peers,lease)
+        return True
     try:
         _step(job)
     except LeaseLost:
@@ -943,24 +1308,25 @@ def run_one():
 def tick():
     global _running
     with _worker:
-        if _running >= 4:
+        if _running >= MAX_SHOPS:
             return
         with closing(shared.db()) as c:
+            _apply_renewals(c,int(time.time()))
             count = len(
                 c.execute(
                     """SELECT DISTINCT l.store_id FROM direct_listings d JOIN listings l ON l.id=d.id
-                WHERE d.due<=? AND d.lease_until<=? LIMIT 4""",
-                    (int(time.time()), int(time.time())),
+                WHERE d.due<=? AND d.lease_until<=? LIMIT ?""",
+                    (int(time.time()), int(time.time()), MAX_SHOPS),
                 ).fetchall()
             )
-        count = min(4 - _running, count)
+        count = max(0, count - _running)
         _running += count
 
     def drain():
         global _running
         try:
             for _ in range(64):
-                if not run_one():
+                if not run_one(batch=True):
                     break
         except Exception as exc:
             shared.event("WB 直接上架", shared.short_error(exc), level="error")

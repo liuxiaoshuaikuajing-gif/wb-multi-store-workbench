@@ -73,6 +73,8 @@ def quarantine(store, ids):
             raise ValueError("WB 未返回有效的价格审查清单。")
         page_ids = []
         for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("WB 价格审查清单中的商品格式无效。")
             nm = row.get("nmID")
             if type(nm) is not int or nm <= 0:
                 raise ValueError("WB 价格审查清单中商品编号无效。")
@@ -145,7 +147,7 @@ def size_prices(price):
     }
 
 
-def current_price_problem(price, discount):
+def current_price_problem(price, discount, currency="CNY"):
     """Validate the currency, base prices and available net prices for every size."""
     if (
         not isinstance(price, dict)
@@ -155,15 +157,16 @@ def current_price_problem(price, discount):
         or price["discount"] != discount
     ):
         return "WB 现行卖家折扣数据无效。"
-    if price.get("currencyIsoCode4217") != "CNY" or not base_prices(price):
-        return f"现行折扣为 {discount}%，WB 未提供完整的人民币原价。"
+    label = "人民币" if currency == "CNY" else str(currency or "")
+    if not currency or price.get("currencyIsoCode4217") != currency or not base_prices(price):
+        return f"现行折扣为 {discount}%，WB 未提供完整的{label}原价。"
     for size in price["sizes"]:
         if size.get("discountedPrice") is not None:
             expected_net = (positive(size["price"]) * (100 - discount) / 100).quantize(
                 Decimal("0.01"), rounding=ROUND_HALF_UP
             )
             if nonnegative(size["discountedPrice"]) != expected_net:
-                return f"现行折扣为 {discount}%，WB 返回的折后售价与人民币原价计算结果有差异。"
+                return f"现行折扣为 {discount}%，WB 返回的折后售价与{label}原价计算结果有差异。"
     return ""
 
 

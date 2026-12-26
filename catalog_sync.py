@@ -5,6 +5,9 @@ import threading
 import time
 
 import catalog_cache as cache
+import catalog_card_verify
+import catalog_price_sync
+import catalog_stock_verify
 import image_cache
 import shared
 import wb_catalog
@@ -21,11 +24,18 @@ def _sync_cards(store, revision):
     now = int(time.time())
     with wb_ops._connection() as db:
         db.execute("BEGIN IMMEDIATE")
-        scan = db.execute("""SELECT trash,cursor FROM catalog_card_scan WHERE store_id=?
+        if not db.execute("""SELECT 1 FROM catalog_sync c JOIN stores s ON s.id=c.store_id
+                WHERE c.store_id=? AND c.revision=? AND s.connection_version=? AND s.removed_at IS NULL""",
+                (sid,revision,store["connection_version"])).fetchone():
+            return
+        scan = db.execute("""SELECT trash,cursor,started FROM catalog_card_scan WHERE store_id=?
             AND revision=? AND started>?""", (sid, revision, now-cache.RETENTION)).fetchone()
         if scan is None:
+            started = time.time()
             db.execute("DELETE FROM catalog_staged_cards WHERE store_id=?", (sid,))
-            db.execute("INSERT OR REPLACE INTO catalog_card_scan VALUES(?,?,?,0,'',0)", (sid, revision, now))
+            db.execute("INSERT OR REPLACE INTO catalog_card_scan VALUES(?,?,?,0,'',0)", (sid, revision, started))
+        else:
+            started = scan["started"]
     trash = bool(scan and scan["trash"])
     cursor = json.loads(scan["cursor"]) if scan and scan["cursor"] else None
     seen = set()
@@ -48,8 +58,10 @@ def _sync_cards(store, revision):
             db.executemany("INSERT OR REPLACE INTO catalog_staged_cards VALUES(?,?,?,?,?,?)",
                            cache.card_rows(sid, cards, trash, observed))
             if trash and not nxt:
-                db.execute("DELETE FROM catalog_cards WHERE store_id=?", (sid,))
-                db.execute("INSERT INTO catalog_cards SELECT * FROM catalog_staged_cards WHERE store_id=?", (sid,))
+                db.execute("DELETE FROM catalog_cards WHERE store_id=? AND observed<=?", (sid,started))
+                # A targeted post-write read can be newer than an earlier page of this scan.
+                db.execute("INSERT OR IGNORE INTO catalog_cards SELECT * FROM catalog_staged_cards WHERE store_id=?", (sid,))
+                catalog_card_verify.publish_snapshot(db, store, started)
                 db.execute("DELETE FROM catalog_staged_cards WHERE store_id=?", (sid,))
                 db.execute("DELETE FROM catalog_card_scan WHERE store_id=?", (sid,))
                 db.execute("""UPDATE catalog_sync SET cards_at=?,phase='stocks',after_nm=0,due=0,detail=''
@@ -169,10 +181,19 @@ def start(sid):
     threading.Thread(target=_worker, args=(sid,), daemon=True, name="catalog-sync").start()
 
 
+def receipt_tick():
+    catalog_price_sync.tick()
+    catalog_stock_verify.tick()
+
+
 def tick():
     global _next_cleanup
+    receipt_tick()
+    wb_catalog.work_receipt_tick()
     now = int(time.time())
     if now >= _next_cleanup:
+        catalog_card_verify.cleanup()
+        catalog_price_sync.cleanup()
         cache.cleanup()
         image_cache.cleanup()
         _next_cleanup = now + 3600

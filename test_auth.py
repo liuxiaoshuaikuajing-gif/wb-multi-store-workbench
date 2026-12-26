@@ -20,10 +20,9 @@ import wb_ops
 
 
 def _fake_token(seller):
-    header = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
     payload = {"sid": seller, "acc": 1, "t": False, "s": 81662, "exp": 4_000_000_000}
     segment = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
-    return header + "." + segment + ".sig"
+    return "eyJhbGciOiJub25lIn0." + segment + ".sig"
 
 
 class AuthAndMultiStoreTest(unittest.TestCase):
@@ -79,6 +78,47 @@ class AuthAndMultiStoreTest(unittest.TestCase):
             raw = exc.read()
             payload = json.loads(raw.decode("utf-8")) if raw else {}
             return exc.code, payload
+
+    def test_fbs_xlsx_download_is_authenticated_and_column_limited(self):
+        import io
+        import zipfile
+        base = self._start_server()
+        opener = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        body = {"scope":"matches","columns":["order_id","article"]}
+        auth.setup_admin("owner","owner-pass")
+        self.assertEqual(self._req(opener,base,"/api/orders/export",body)[0],401)
+        self._req(opener,base,"/api/auth/login",{"username":"owner","password":"owner-pass"})
+        req = Request(base+"/api/orders/export", data=json.dumps(body).encode(),
+                      headers={"Content-Type":"application/json","X-Workbench":"1"})
+        with opener.open(req, timeout=5) as response:
+            self.assertEqual(response.status,200)
+            self.assertEqual(response.headers.get_content_type(),app.order_export.MIME)
+            self.assertIn(".xlsx",response.headers["Content-Disposition"])
+            self.assertEqual(response.headers["Cache-Control"],"no-store")
+            with zipfile.ZipFile(io.BytesIO(response.read())) as workbook:
+                sheet = workbook.read("xl/worksheets/sheet1.xml").decode()
+                self.assertIn("ord-1",sheet)
+                self.assertIn("ART-1",sheet)
+                self.assertNotIn("旗舰一店",sheet)
+        for fields in ([], ["order_id","order_id"], ["secret"], ["destination"], ["lease"], [123]):
+            self.assertEqual(self._req(opener,base,"/api/orders/export",dict(body,columns=fields))[0],400)
+
+    def test_new_account_cannot_inherit_work_history_from_a_deleted_account(self):
+        owner = auth.setup_admin("owner", "owner-password")
+        with closing(shared.db()) as conn, conn:
+            conn.execute("DROP TABLE IF EXISTS user_id_counter")
+            conn.execute(
+                "INSERT INTO events(at,level,action,detail,user_id,agent_id) VALUES(1,'info','旧工作记录','',43,52)"
+            )
+        auth.init()
+        def make_agent(name):
+            return auth.save_user({"username": name, "password": "agent-password", "role": "agent"}, acting_user=owner)
+        first = make_agent("agent-one")
+        self.assertGreater(first["id"], 52)
+        auth.delete_user(first["id"], acting_user=owner)
+        auth.init()
+        second = make_agent("agent-two")
+        self.assertGreater(second["id"], first["id"])
 
     def test_claims_provider_is_store_scoped_and_separate_from_agent_plugin(self):
         import hashlib
@@ -506,6 +546,29 @@ class LinuxCloudCompatTest(unittest.TestCase):
 
 
 class SubAccountLogsAndAgentPlatformTest(unittest.TestCase):
+    def test_validate_replacement_feishu_credentials_before_committing_settings(self):
+        import orders_feishu
+        admin = auth.setup_admin("root","testuser123")
+        agent = auth.save_user(dict(username="owneragent",role="agent",password="testuser123"),acting_user=admin)
+        aid = agent["id"]
+        shared.save_feishu("cli_prior","original-secret",agent_id=aid)
+        shared.set_setting("schedule_enabled","1",agent_id=aid)
+        body=dict(feishuApp="cli_new",feishuSecret="new-test-secret",threshold="38")
+        with patch.object(orders_feishu,"_get_bytes",return_value=b'{"code":10014}'):
+            with self.assertRaisesRegex(orders_feishu.FeishuError,"10014"):
+                app.post_api("settings",body,user=agent)
+        self.assertEqual(shared.feishu_credentials(agent_id=aid),("cli_prior","original-secret"))
+        self.assertNotEqual(shared.setting("threshold",agent_id=aid),"38")
+        self.assertFalse(shared.setting("feishu_recheck",agent_id=aid))
+        with patch.object(orders_feishu,"_get_bytes",return_value=b'{"code":0,"tenant_access_token":"test"}'):
+            result=app.post_api("settings",body,user=agent)
+        self.assertNotIn("new-test-secret",str(result))
+        self.assertNotIn("feishu_auth",result)
+        self.assertEqual(shared.feishu_credentials(agent_id=aid),("cli_new","new-test-secret"))
+        self.assertFalse(shared.setting("feishu_recheck",agent_id=aid))
+        self.assertFalse(shared.setting("feishu_recheck"))
+        self.assertEqual(shared.feishu_credentials(),("",""))
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -696,6 +759,130 @@ class SubAccountLogsAndAgentPlatformTest(unittest.TestCase):
         self.assertEqual(401, self._req(agent_op, base, "/api/init")[0])
         self.assertEqual(401, self._req(agent_staff_op, base, "/api/init")[0])
 
+    def test_order_subjects_warehouses_pagination_and_scoped_manual_sync(self):
+        admin = {"id": 1, "role": "admin"}
+        agent = {"id": 7, "role": "agent"}
+        staff = {"id": 8, "role": "staff", "parentId": 7, "permissions": ["orders"], "allowedStores": []}
+        xi = shared.save_store("西安店", self.agent_sid_token, checked=True, owner_agent_id=7)
+        he = shared.save_store("河北店", _fake_token("hebei-shop"), checked=True, owner_agent_id=9)
+        shared.set_setting("threshold", "15", agent_id=7)
+        with closing(shared.db()) as c, c:
+            # The same warehouse number identifies different warehouses at different sellers.
+            c.executemany("INSERT INTO wb_warehouses(store_id,warehouse_id,name,updated) VALUES(?,'100',?,1)",
+                          [(self.root_sid, "合肥DPX"), (xi, "uni-西安店")])
+            c.executemany("""INSERT INTO wb_orders(store_id,order_id,warehouse_id,store_name,created_at,nm_id,article,seller_price,cost)
+                          VALUES(?,?,?,'店','2026-12-18T10:00:00+08:00','123','ABC','100','20')""",
+                          [(self.root_sid,"M","100"), (he,"H","100"), (he,"empty","")] +
+                          [(xi, str(i), "100") for i in range(52)])
+
+        def orders(user=admin, **kw):
+            return app.get_api("orders", kw, user=user)
+
+        self.assertEqual(55, orders()["total"])
+        main = orders(agentIds="main")["items"]
+        self.assertEqual([(None, "合肥DPX", "正常")], [(r["owner_agent_id"],r["warehouse_name"],r["warning"]) for r in main])
+        self.assertEqual(54, orders(agentIds="7,9,7")["total"])
+        self.assertEqual(53, orders(agentIds="main,7")["total"])
+        self.assertEqual(0, orders(agentIds="7", store=he)["total"])
+        self.assertEqual(0, orders(agentIds="999")["total"])
+        self.assertEqual(2, orders(agentId="9")["total"])
+        self.assertTrue(all(not r["warehouse_name"] for r in orders(agentIds="9")["items"]))
+        self.assertEqual(52, orders(agentIds="7,9", status="预警")["total"])
+        self.assertEqual(0, orders(agentIds="7", search="合肥")["total"])
+        self.assertEqual(52, orders(agentIds="7,9", search="UNI仓库")["total"])
+        first = orders(agentIds="7,9", search="UNI")
+        second = orders(agentIds="7,9", search="UNI", offset="50")
+        self.assertEqual([52,50,2], [first["total"],len(first["items"]),len(second["items"])])
+        self.assertEqual(52, len({r["order_id"] for r in first["items"] + second["items"]}))
+        self.assertTrue(all(r["warehouse_name"]=="uni-西安店" and not r["purchase"]["canPay"] for r in first["items"]))
+        self.assertEqual(0, orders(staff)["total"])
+        staff["allowedStores"] = [xi]
+        for who in (agent, staff):
+            self.assertEqual(52, orders(who)["total"])
+            with self.assertRaises(PermissionError):
+                orders(who, agentIds="7,main")
+            with self.assertRaises(PermissionError):
+                app.post_api("sync", {"agentIds":"7,main"}, user=who)
+        for invalid in ("7,", "invalid", "0", "main,all", []):
+            with self.assertRaises(ValueError):
+                orders(agentIds=invalid)
+        with patch.object(app.workflow, "job", side_effect=lambda label,fn,key:fn()), \
+             patch.object(app.workflow, "sync", return_value="ok") as sync:
+            app.post_api("sync", {"agentIds":"7,9","export":True}, user=admin)
+            self.assertCountEqual([xi,he],sync.call_args.args[0])
+            self.assertTrue(sync.call_args.kwargs["export"])
+            with self.assertRaises(ValueError):
+                app.post_api("sync", {"agentIds":"999"}, user=admin)
+            self.assertEqual(1,sync.call_count)
+
+    def test_fbs_order_dates_use_beijing_boundaries_before_paging_and_status(self):
+        admin = {"id": 1, "role": "admin"}
+        other = shared.save_store("代理店", self.agent_sid_token, checked=True, owner_agent_id=7)
+        with closing(shared.db()) as c, c:
+            c.executemany("""INSERT INTO wb_orders(store_id,order_id,store_name,created_at,article)
+                             VALUES(?,?,'测试',?,'ABC')""", [
+                (self.root_sid, "before", "2026-12-17T23:59:59.999+08:00"),
+                (self.root_sid, "first", "2026-12-18T00:00:00.000+08:00"),
+                (self.root_sid, "last", "2026-12-18T23:59:59.999+08:00"),
+                (self.root_sid, "next", "2026-12-19T00:00:00.000+08:00"),
+                (other, "other", "2026-12-18T14:00:00.000+08:00"),
+            ] + [(self.root_sid, str(i), "2026-12-18T14:00:59.999+08:00") for i in range(50)])
+
+        def orders(**params):
+            return app.get_api("orders", params, user=admin)
+
+        day = dict(startDate="2026-12-18", endDate="2026-12-18")
+        self.assertEqual(55, orders()["total"])
+        self.assertEqual(53, orders(**day)["total"])
+        page = orders(**day, agentIds="main", search="abc", offset="50")
+        self.assertEqual(52, page["total"])
+        self.assertEqual(2, len(page["items"]))
+        self.assertEqual("first", page["items"][-1]["order_id"])
+        self.assertEqual(50, orders(store=self.root_sid, startDate="2026-12-18T14:00",
+                                    endDate="2026-12-18T14:00", status="待填成本")["total"])
+        self.assertEqual(1, orders(startDate="2026-12-19")["total"])
+        self.assertEqual(1, orders(endDate="2026-12-17T23:59")["total"])
+        self.assertEqual(1, app.get_api("orders", day, user={"id":7, "role":"agent"})["total"])
+        for invalid in ("2026-02-30", "2026-12-18T24:00", "bogus", "2026-12-18T13:01"):
+            with self.assertRaises(ValueError):
+                orders(startDate=invalid, endDate="2026-12-18T13:00")
+
+    def test_feishu_alerts_share_store_scope_and_never_return_provider_details(self):
+        sid = shared.save_store("代理店", self.agent_sid_token, checked=True, owner_agent_id=7, store_group="old")
+        admin = {"id": 1, "role": "admin"}
+        agent = {"id": 7, "role": "agent"}
+        staff = {"id": 8, "role": "staff", "parentId": 7, "permissions": ["orders"], "allowedStores": []}
+        now = app.datetime.now(app.workflow.CN)
+        for aid in (None, 7):
+            shared.set_setting("schedule_enabled", "1", agent_id=aid)
+            shared.set_setting("daily_time", (now - app.timedelta(minutes=45)).strftime("%H:%M"), agent_id=aid)
+        shared.set_setting("feishu_old_since", (now - app.timedelta(days=1)).date().isoformat(), agent_id=7)
+        with closing(shared.db()) as c, c:
+            for index, (store, minutes, canceled, managed) in enumerate([
+                (sid, 80, 0, 0), (sid, 40, 0, 0), (sid, 60, 1, 0), (sid, 45, 0, 1),
+                (sid, 6000, 0, 0), (self.root_sid, 50, 0, 0)
+            ]):
+                c.execute("""INSERT INTO wb_orders(store_id,order_id,store_name,created_at,nm_id,article,is_canceled,sheet_managed)
+                             VALUES(?,?,'测试',?,'123','X',?,?)""",
+                          (store, str(index), (now - app.timedelta(minutes=minutes)).isoformat(), canceled, managed))
+        orders_sync._issue(sid, "飞书同步", "老店铺 " + now.strftime("%Y-%m"), "10014 secret-do-not-return")
+        alerts = app.get_api("orders", {"search": "无匹配"}, user=agent)["feishuAlerts"]
+        self.assertEqual([1], [a["count"] for a in alerts])
+        self.assertIn("10014", alerts[0]["hint"])
+        self.assertNotIn("secret", str(alerts))
+        self.assertTrue(alerts[0]["canConfigure"])
+        self.assertEqual([], app.get_api("orders", {}, user=staff)["feishuAlerts"])
+        staff["allowedStores"] = [sid]
+        self.assertFalse(app.get_api("orders", {}, user=staff)["feishuAlerts"][0]["canConfigure"])
+        self.assertEqual(2, len(app.overview(None, user=admin)["feishuAlerts"]))
+        self.assertEqual(1, len(app.get_api("orders", {"agentIds":"7"}, user=admin)["feishuAlerts"]))
+        self.assertNotIn("10014", str(app.get_api("orders", {"agentIds":"main"}, user=admin)["feishuAlerts"]))
+        self.assertNotIn("10014", str(app.overview(user=admin, sid=self.root_sid)["feishuAlerts"]))
+        shared.set_setting("daily_time", (now - app.timedelta(minutes=10)).strftime("%H:%M"), agent_id=7)
+        self.assertEqual(0, app.get_api("orders", {}, user=agent)["feishuAlerts"][0]["count"])
+        shared.set_setting("schedule_enabled", "0", agent_id=7)
+        self.assertEqual([], app.get_api("orders", {}, user=agent)["feishuAlerts"])
+
     def test_agent_orders_overview_and_jobs_never_leak_root_data(self):
         base = self._start_server()
         admin_op = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
@@ -715,11 +902,11 @@ class SubAccountLogsAndAgentPlatformTest(unittest.TestCase):
 
         status, ag1 = self._req(ag1_op, base, "/api/agents/save", None)  # admin creates both agents
         self.assertEqual(401, status)
-        _, ag1 = self._req(admin_op, base, "/api/agents/save", {"username": "agent_a", "displayName": "示例甲", "password": "pw-agent_a-123"})
-        _, ag2 = self._req(admin_op, base, "/api/agents/save", {"username": "agent_b", "displayName": "示例乙", "password": "pw-agent_b-123"})
+        _, ag1 = self._req(admin_op, base, "/api/agents/save", {"username": "xian", "displayName": "西安", "password": "pw-xian-123"})
+        _, ag2 = self._req(admin_op, base, "/api/agents/save", {"username": "hebei", "displayName": "河北", "password": "pw-hebei-123"})
 
-        self.assertEqual(200, self._req(ag1_op, base, "/api/auth/login", {"username": "agent_a", "password": "pw-agent_a-123"})[0])
-        self.assertEqual(200, self._req(ag2_op, base, "/api/auth/login", {"username": "agent_b", "password": "pw-agent_b-123"})[0])
+        self.assertEqual(200, self._req(ag1_op, base, "/api/auth/login", {"username": "xian", "password": "pw-xian-123"})[0])
+        self.assertEqual(200, self._req(ag2_op, base, "/api/auth/login", {"username": "hebei", "password": "pw-hebei-123"})[0])
 
         # Agent with 0 stores sees 0 orders, 0 overview counts/costs, and no root jobs
         status, ag2_orders = self._req(ag2_op, base, "/api/orders")
@@ -737,21 +924,21 @@ class SubAccountLogsAndAgentPlatformTest(unittest.TestCase):
         self.assertEqual([], ag2_logs["jobs"])
 
         # Agent 1 adds own store and creates an order -> sees only own store, never root store
-        with patch.object(shared, "check_store", return_value="示例甲一店"):
-            status, added = self._req(ag1_op, base, "/api/stores/add", {"name": "示例甲一店", "token": self.agent_sid_token, "group": "new"})
+        with patch.object(shared, "check_store", return_value="西安一店"):
+            status, added = self._req(ag1_op, base, "/api/stores/add", {"name": "西安一店", "token": self.agent_sid_token, "group": "new"})
         self.assertEqual(200, status)
         ag1_sid = added["id"]
         with closing(shared.db()) as c, c:
             c.execute(
                 """INSERT INTO wb_orders(store_id,order_id,store_name,created_at,nm_id,article,seller_price,order_amount,cost,is_canceled)
-                   VALUES(?,'agent_a-ord-1','示例甲一店',?,'222','TEST-A-ART','80','75','15',0)""",
+                   VALUES(?,'xian-ord-1','西安一店',?,'222','XIAN-ART','80','75','15',0)""",
                 (ag1_sid, f"{today_str}T11:00:00+08:00"),
             )
 
         status, ag1_orders = self._req(ag1_op, base, "/api/orders")
         self.assertEqual(200, status)
         self.assertEqual(1, ag1_orders["total"])
-        self.assertEqual(["agent_a-ord-1"], [x["order_id"] for x in ag1_orders["items"]])
+        self.assertEqual(["xian-ord-1"], [x["order_id"] for x in ag1_orders["items"]])
 
         status, ag1_ov = self._req(ag1_op, base, "/api/overview")
         self.assertEqual(200, status)
@@ -764,18 +951,18 @@ class SubAccountLogsAndAgentPlatformTest(unittest.TestCase):
             base,
             "/api/users/save",
             {
-                "username": "agent_a_all_staff",
-                "displayName": "示例甲运营",
+                "username": "xian_all_staff",
+                "displayName": "西安运营",
                 "password": "pw-staff-123",
                 "permissions": ["overview", "orders"],
                 "storeScope": "all",
             },
         )
         self.assertEqual(200, status)
-        self.assertEqual(200, self._req(ag1_staff_op, base, "/api/auth/login", {"username": "agent_a_all_staff", "password": "pw-staff-123"})[0])
+        self.assertEqual(200, self._req(ag1_staff_op, base, "/api/auth/login", {"username": "xian_all_staff", "password": "pw-staff-123"})[0])
         status, st_orders = self._req(ag1_staff_op, base, "/api/orders")
         self.assertEqual(200, status)
-        self.assertEqual(["agent_a-ord-1"], [x["order_id"] for x in st_orders["items"]])
+        self.assertEqual(["xian-ord-1"], [x["order_id"] for x in st_orders["items"]])
 
         # Admin overview aggregates root + all agents AND can switch cleanly to main / individual agents
         status, admin_all_ov = self._req(admin_op, base, "/api/overview")
@@ -807,6 +994,10 @@ class SubAccountLogsAndAgentPlatformTest(unittest.TestCase):
         # Non-admin cannot switch overview agent scope
         self.assertEqual(403, self._req(ag1_op, base, "/api/overview?agentId=main")[0])
         self.assertEqual(403, self._req(ag1_staff_op, base, "/api/overview?agentId=main")[0])
+        self.assertEqual(403, self._req(ag1_op, base, "/api/orders?agentIds=main")[0])
+        self.assertEqual(403, self._req(ag1_staff_op, base, "/api/orders?agentIds=main")[0])
+        self.assertEqual(2, self._req(admin_op, base, f"/api/orders?agentIds=main%2C{ag1['id']}")[1]["total"])
+        self.assertEqual(0, self._req(admin_op, base, f"/api/orders?agentIds={ag2['id']}")[1]["total"])
 
 
 if __name__ == "__main__":

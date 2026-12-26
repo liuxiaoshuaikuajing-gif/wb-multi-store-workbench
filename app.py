@@ -14,17 +14,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
 import orders_sync
+import order_export
+import procurement
 import auth
 import customer_schedule
 import discount_daily
 import history
+import worklog
 import shared
 import wb_catalog
 import catalog_cache
 import catalog_sync
+import catalog_queue
 import rights_auto
 import image_cache
 import wb_finance
+import order_profit
 import wb_ops
 import wb_promotions
 import workflow
@@ -107,6 +112,307 @@ def selected(value, user=None, store_ids=None):
                 list(allowed),
             )
     return "store_id IN (SELECT id FROM stores WHERE sandbox=0 AND removed_at IS NULL)", []
+
+
+def _order_date_bounds(params):
+    """created_at is stored in Beijing ISO time. Bound the indexed column directly."""
+    def bound(key, end=False):
+        raw = str(params.get(key) or "").strip()
+        if not raw:
+            return None
+        try:
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2})?", raw):
+                raise ValueError
+            value = datetime.fromisoformat(raw)
+            if end:
+                value += timedelta(days=1) if len(raw) == 10 else timedelta(minutes=1)
+        except (ValueError, OverflowError):
+            raise ValueError("下单时间无效，请选择有效的日期和时间。") from None
+        # A bare date also includes older rows that only stored the day.
+        return value.isoformat(timespec="minutes") if value.hour or value.minute else value.date().isoformat()
+
+    begin, stop = bound("startDate"), bound("endDate", end=True)
+    if begin and stop and begin >= stop:
+        raise ValueError("下单开始时间不能晚于结束时间。")
+    return begin, stop
+
+
+def _order_subjects(params, user):
+    """Return the requested owners. Zero is the main workspace, never a wildcard."""
+    if "agentIds" not in params and "agentId" not in params:
+        return None
+    if user.get("role") != "admin":
+        raise PermissionError("仅总账户可按主体筛选 FBS 订单。")
+    if "agentIds" in params and "agentId" in params:
+        raise ValueError("请仅指定一组订单主体。")
+    raw = params.get("agentIds", params.get("agentId"))
+    if raw in ("", "all") and "agentId" in params:
+        return None
+    parts = raw if isinstance(raw, list) else str(raw).split(",")
+    owners = set()
+    for token in parts:
+        token = str(token).strip()
+        if token == "main":
+            owners.add(0)
+        elif re.fullmatch(r"[1-9][0-9]{0,17}", token):
+            owners.add(int(token))
+        else:
+            raise ValueError("订单主体无效，请重新选择。")
+    if not owners:
+        raise ValueError("请至少选择一个订单主体。")
+    return sorted(owners)
+
+
+def _order_selection(q, user):
+    """One set of access, date, keyword and status predicates for list, download and shipping."""
+    auth.require_feature(user, "orders")
+    sid = q.get("store","")
+    if not isinstance(sid, str) or not isinstance(q.get("search",""),str) or not isinstance(q.get("status") or "",str):
+        raise ValueError("订单筛选参数无效。")
+    term = q.get("search", "").strip()
+    where, args = selected(sid, user)
+    subjects = _order_subjects(q, user)
+    if subjects is not None:
+        marks = ",".join("?" for _ in subjects)
+        where += (f" AND store_id IN (SELECT id FROM stores WHERE sandbox=0 AND removed_at IS NULL "
+                  f"AND COALESCE(owner_agent_id,0) IN ({marks}))")
+        args.extend(subjects)
+    store_scope = where, args.copy()
+    # Older callers use status=已取消. The current FBS page sends the independent
+    # cancellation choice for the list, Excel exports and tracking lookups.
+    cancellation = q.get("cancelMode", "all")
+    if cancellation not in ("hide", "only", "all"):
+        raise ValueError("请选择有效的取消订单筛选项。")
+    if cancellation != "all":
+        where += " AND fbs_canceled(supplier_status,wb_status,is_canceled)=?"
+        args.append(int(cancellation == "only"))
+    begin, stop = _order_date_bounds(q)
+    if begin:
+        where += " AND created_at>=?"
+        args.append(begin)
+    if stop:
+        where += " AND created_at<?"
+        args.append(stop)
+    status = q.get("status")
+    if status == "飞书待核对":
+        where += """ AND (store_id,order_id) IN (
+                     SELECT v.store_id,v.order_id FROM procurement_sheet_reviews v
+                     JOIN stores s ON v.store_id=s.id
+                     JOIN procurement_orders p ON p.store_id=v.store_id AND p.order_id=v.order_id
+                     WHERE v.owner=? AND v.owner=p.owner AND v.owner=COALESCE(s.owner_agent_id,0)
+                       AND s.sandbox=0 AND s.removed_at IS NULL)"""
+        args.append(auth.tenant_id(user) or 0)
+        status = None
+    batch_field = {"可批量采购":"batchReady", "可批量重新支付":"canRetryPayment"}.get(status)
+    if batch_field:
+        auth.require_feature(user, "purchase_pay")
+        if batch_field == "canRetryPayment":
+            where += """ AND (store_id,order_id) IN (
+                         SELECT p.store_id,p.order_id FROM procurement_orders p JOIN stores s ON s.id=p.store_id
+                         WHERE p.owner=? AND p.owner=COALESCE(s.owner_agent_id,0) AND s.sandbox=0
+                         AND p.status='closed' AND p.number<>'')"""
+        else:
+            where += """ AND EXISTS (SELECT 1 FROM procurement_templates t JOIN stores s ON s.id=t.store_id
+                         WHERE t.owner=? AND COALESCE(s.owner_agent_id,0)=t.owner AND s.sandbox=0
+                         AND t.store_id=wb_orders.store_id AND t.nm_id=wb_orders.nm_id
+                         AND t.chrt_id=wb_orders.chrt_id)"""
+        args.append(auth.tenant_id(user) or 0)
+        status = None
+    purchase_states = procurement.FILTERS.get(status)
+    purchase_match = """(store_id,order_id) IN (
+        SELECT p.store_id,p.order_id FROM procurement_orders p JOIN stores s ON s.id=p.store_id
+        WHERE p.owner=COALESCE(s.owner_agent_id,0) AND """
+    if status in ("1688 待取快递单号", "1688 已有快递单号"):
+        condition = "=" if status == "1688 待取快递单号" else "<>"
+        where += " AND " + purchase_match + f"""p.number<>'' AND p.status IN ('paid','shipped','finished')
+                                                  AND p.tracking{condition}'[]')"""
+        status = None
+    if purchase_states:
+        where += " AND " + purchase_match + "p.status IN (" + ",".join("?" for _ in purchase_states) + "))"
+        args.extend(purchase_states)
+        status = None
+    if term:
+        where += """ AND (instr(order_id,?) OR instr(lower(article),lower(?)) OR instr(nm_id,?)
+            OR instr(store_name,?) OR instr(sheet_purchase_number,?) OR instr(warehouse_id,?)
+            OR (store_id,warehouse_id) IN (SELECT store_id,warehouse_id FROM wb_warehouses
+                                           WHERE instr(lower(name),lower(?)))
+            OR """ + purchase_match + """
+            (instr(p.number,?) OR instr(lower(p.tracking),lower(?))))
+            OR (store_id,order_id) IN (SELECT h.store_id,h.order_id FROM procurement_refunds h
+                JOIN stores s ON s.id=h.store_id WHERE h.owner=COALESCE(s.owner_agent_id,0)
+                AND h.owner=? AND instr(h.number,?)))"""
+        warehouse_term = re.sub(r"(?i)^(合肥|郑州|UNI)仓库$", r"\1", term)
+        args.extend([term] * 6 + [warehouse_term, term, term, auth.tenant_id(user) or 0, term])
+    return where, args, store_scope, status, batch_field
+
+
+def _order_page_size(q):
+    raw = str(q.get("pageSize", 50))
+    if not re.fullmatch(r"[1-9][0-9]{0,2}", raw) or int(raw) > 500:
+        raise ValueError("每页显示数量须为 1 至 500 之间的整数。")
+    return int(raw)
+
+
+def _order_results(q, user, *, export=None, tracking=False):
+    where, args, store_scope, status, batch_field = _order_selection(q, user)
+    page_size = _order_page_size(q)
+    limited = not tracking and (export is None or q.get("scope") == "page")
+    offset = max(0, int(q.get("offset", 0))) if limited else 0
+    if tracking:
+        # Match only purchases of this buyer. WB order time and 1688 payment time are independent.
+        pay_filter, pay_args = procurement.tracking_filter(q, user)
+        where += " AND (store_id,order_id) IN (" + pay_filter + ")"
+        args.extend(pay_args)
+    with closing(shared.db()) as c:
+        c.create_function("fbs_canceled", 3, orders_sync.is_canceled_status, deterministic=True)
+        c.execute("BEGIN")
+        stores = {r[0]: (r[1], r[2], r[3]) for r in c.execute(
+            "SELECT id,store_group,owner_agent_id,sandbox FROM stores WHERE removed_at IS NULL")}
+        account = procurement.order_status(c,user)
+        if batch_field and (not account["canPay"] or not account["signed"]
+                            or (batch_field == "batchReady" and not account["hasDefault"])):
+            where += " AND 0"
+        paged = limited and not status and not batch_field
+        sql = """SELECT wb_orders.*,
+              (SELECT d.cost FROM catalog_order_costs d JOIN stores s ON s.id=d.store_id
+               WHERE d.store_id=wb_orders.store_id AND d.order_id=wb_orders.order_id
+                 AND d.nm_id=wb_orders.nm_id AND d.chrt_id=wb_orders.chrt_id
+                 AND d.owner=COALESCE(s.owner_agent_id,0) AND s.sandbox=0 AND s.removed_at IS NULL)
+              AS catalog_cost FROM wb_orders WHERE """ + where + " ORDER BY created_at DESC,store_id,order_id"
+        total = 0
+        if paged:
+            if export is None:
+                total = c.execute("SELECT count(*) FROM wb_orders WHERE " + where, args).fetchone()[0]
+            sql += " LIMIT ? OFFSET ?"
+            args.extend([page_size, offset])
+        thresholds = {}
+
+        def matches():
+            nonlocal total
+            for raw in c.execute(sql, args):
+                group, owner, sandbox = stores[raw["store_id"]]
+                if owner not in thresholds:
+                    thresholds[owner] = orders_sync.current_threshold(agent_id=owner)
+                d = orders_sync.decorated(raw, thresholds[owner])
+                d["store_group"] = group
+                d["owner_agent_id"] = owner
+                if status == "预填成本":
+                    if not d.get("using_catalog_cost"):
+                        continue
+                elif status and d["warning"] != status:
+                    continue
+                if batch_field or export is not None:
+                    d["purchase"] = procurement._view(c, d, user, -1 if sandbox else (owner or 0))
+                    if batch_field and not d["purchase"][batch_field]:
+                        continue
+                if limited and not paged:
+                    total += 1
+                    if not offset < total <= offset + page_size:
+                        continue
+                yield d
+
+        if tracking:
+            return procurement.tracking_targets(c, matches(), user, q)
+        if export is not None:
+            shipment_date = q.get("shipmentDate") or ""
+            if shipment_date:
+                try:
+                    datetime.strptime(shipment_date, "%Y-%m-%d")
+                except (TypeError, ValueError):
+                    raise ValueError("厂家发货日期无效。") from None
+            owners = {r[0]:r[1] for r in c.execute(
+                "SELECT id,COALESCE(NULLIF(display_name,''),username) FROM users WHERE role='agent'")}
+            names = {(s,w):n for s,w,n in c.execute("SELECT store_id,warehouse_id,name FROM wb_warehouses")}
+            def export_rows():
+                matched = False
+                stream = matches()
+                if any(col[0].startswith("profit_") for col in export):
+                    stream = order_profit.with_profit(c, stream)
+                for d in stream:
+                    d["warehouse_name"] = names.get((d["store_id"],d["warehouse_id"]), "")
+                    item = order_export.values(d, owners, shipment_date)
+                    if item is not None:
+                        matched = True
+                        yield item
+                if shipment_date and not matched:
+                    raise ValueError("当前范围内没有该日发货的包裹。请先拉取快递单号并补查已有单号的发货时间。")
+            return order_export.workbook(export, export_rows())
+        rows = list(order_profit.with_profit(c, matches()))
+        names = orders_sync.warehouse_names({d["store_id"] for d in rows})
+        for d in rows:
+            d["warehouse_name"] = names.get((d["store_id"], d["warehouse_id"]), "")
+        if not batch_field:
+            procurement.attach(c, rows, user)
+        return {"items": rows, "total": total, "pageSize": page_size, "procurement": account,
+                "feishuAlerts": _feishu_alerts(c, user, *store_scope)}
+
+
+def _feishu_alerts(c, user, where, args):
+    """Live order-sync health within the same authorised store selection as the page."""
+    if not auth.has_feature(user, "orders"):
+        return []
+    import orders_feishu
+
+    now = datetime.now(workflow.CN)
+    recent = (now - timedelta(days=1)).isoformat(timespec="seconds")
+    groups = {}
+    for sid, aid, group in c.execute(
+        """SELECT * FROM (SELECT id AS store_id,owner_agent_id,store_group FROM stores
+           WHERE sandbox=0 AND removed_at IS NULL) WHERE """ + where, args
+    ):
+        groups.setdefault((aid, group), []).append(sid)
+    alerts = []
+    for (aid, group), ids in groups.items():
+        if shared.setting("schedule_enabled", agent_id=aid) != "1":
+            continue
+        first = shared.setting("purchase_first_due", "0", agent_id=aid)
+        if first.isdigit() and int(first) > now.timestamp():
+            continue
+        # Orders received after the last daily slot are waiting for the next one.
+        # Allow the current batch time to finish before reporting missing rows.
+        due = workflow.latest_boundary(now - timedelta(minutes=30), shared.setting("daily_time", agent_id=aid))
+        overdue = due.isoformat(timespec="milliseconds")
+        label = "老店铺" if group == "old" else "新店铺"
+        marks = ",".join("?" for _ in ids)
+        problem = c.execute(
+            f"""SELECT stage,message FROM order_sync_issues WHERE store_id IN ({marks})
+                AND created_at>=? AND (stage IN ('飞书订单','缺单状态核验') OR
+                (stage IN ('飞书同步','成本回读') AND (item=? OR item LIKE ?)))
+                ORDER BY created_at DESC LIMIT 1""",
+            [*ids, recent, label, label + " %"],
+        ).fetchone()
+        try:
+            cutoff = orders_feishu._effective_cutoff(group, None, aid) or ""
+        except ValueError:
+            problem, cutoff = ("飞书同步", "起始时间"), overdue
+        count = 0 if first.isdigit() and int(first) > due.timestamp() else c.execute(
+            f"""SELECT COUNT(*) FROM wb_orders WHERE store_id IN ({marks}) AND is_canceled=0
+                AND sheet_managed=0 AND created_at>=? AND created_at<?""",
+            [*ids, cutoff, overdue],
+        ).fetchone()[0]
+        if not count and not problem:
+            continue
+        owner = "主账户" if aid is None else "本代理"
+        if aid is not None and user["role"] == "admin":
+            row = c.execute("SELECT COALESCE(NULLIF(display_name,''),username) FROM users WHERE id=?", (aid,)).fetchone()
+            owner = "代理 " + (row[0] if row else str(aid))
+        # Never pass vendor responses, sheet data or credentials to the page.
+        reason = problem[1] if problem else ""
+        if "10014" in reason:
+            hint = "飞书鉴权失败（10014），请该账户管理员核对 App ID 和 App Secret。"
+        elif "99991672" in reason:
+            hint = "请该账户管理员检查飞书应用权限、版本发布和表格编辑授权。"
+        elif "表头" in reason or "采购列" in reason:
+            hint = "请核对采购表首行表头，保留现有采购数据。"
+        elif "起始时间" in reason:
+            hint = "请检查采购表同步起始时间。"
+        elif problem:
+            hint = problem[0] + "未完成，请查看操作日志，系统会按计划重试。"
+        else:
+            hint = "请查看定时导入记录。下次定时导入会查漏，也可手动全量导入飞书。"
+        alerts.append({"scope": owner + " · " + label, "count": count, "hint": hint,
+                       "canConfigure": aid == auth.tenant_id(user) and auth.has_feature(user, "settings")})
+    return alerts
 
 
 def _parse_overview_dates(days=30, start_date="", end_date=""):
@@ -462,6 +768,7 @@ def overview(
     else:
         c_begin, c_end, c_span = begin, end, span_days
     with closing(shared.db()) as c:
+        feishu_alerts = _feishu_alerts(c, user, where, args)
         points = {
             r[0]: dict(r)
             for r in c.execute(
@@ -609,6 +916,7 @@ def overview(
         "balanceSummary": balance_summary,
         "costSummary": cost_summary,
         "agentSummary": agent_summary,
+        "feishuAlerts": feishu_alerts,
         "statusSummary": {
             "totalCount": total_status_count,
             "totalAmount": round(total_status_amount, 2),
@@ -654,8 +962,7 @@ def config(user=None):
         {
             "feishuConnected": bool(shared.setting("feishu_auth", agent_id=tid)) if not can_settings else bool(app_id),
             "feishuApp": app_id,
-            "extensionAvailable": (shared.ROOT / "extension").is_dir(),
-            "extensionPath": str(shared.ROOT / "extension") if (shared.ROOT / "extension").is_dir() else "",
+            "extensionPath": str(shared.ROOT / "extension"),
             "arbitrationExtensionPath": str(shared.ROOT / "arbitration-extension"),
             "feishuBusinessUrl": orders_sync.business_sheet_url("new", agent_id=tid),
             "feishuOldBusinessUrl": orders_sync.business_sheet_url("old", agent_id=tid),
@@ -817,6 +1124,10 @@ def get_api(path, q, user=None):
 
 
 def _get_api_inner(path, q, sid, user):
+    if path == "procurement/settings":
+        return procurement.settings(user)
+    if path == "logs/workload":
+        return worklog.workload(user, q)
     allowed = _allowed_store_ids(user)
     if path == "rights/manual":
         auth.require_feature(user, "rights")
@@ -889,29 +1200,10 @@ def _get_api_inner(path, q, sid, user):
     if path == "stores":
         return _enriched_stores(user)
     if path == "orders":
+        return _order_results(q, user)
+    if path == "orders/export-fields":
         auth.require_feature(user, "orders")
-        term = q.get("search", "").strip()
-        where, args = selected(sid, user)
-        if term:
-            where += " AND (instr(order_id,?) OR instr(lower(article),lower(?)) OR instr(nm_id,?) OR instr(store_name,?))"
-            args.extend([term] * 4)
-        offset = max(0, int(q.get("offset", 0)))
-        with closing(shared.db()) as c:
-            groups = dict(c.execute("SELECT id, store_group FROM stores"))
-            rs = c.execute("SELECT * FROM wb_orders WHERE " + where + " ORDER BY created_at DESC", args)
-            threshold = orders_sync.current_threshold(agent_id=auth.tenant_id(user))
-            status = q.get("status")
-            found = 0
-            rows = []
-            for r in rs:
-                d = orders_sync.decorated(dict(r), threshold)
-                d["store_group"] = groups.get(d["store_id"], "new")
-                if status and d["warning"] != status:
-                    continue
-                if offset <= found < offset + 50:
-                    rows.append(d)
-                found += 1
-            return {"items": rows, "total": found}
+        return order_export.options()
     if path == "queue":
         auth.require_feature(user, "listings")
         paged = any(key in q for key in ("page", "pageSize", "search", "status"))
@@ -1013,16 +1305,24 @@ def _get_api_inner(path, q, sid, user):
     if path == "products":
         auth.require_feature(user, "products", "listings")
         return wb_ops.products(s, q.get("search", ""), 50)
+    if path == "listing/status":
+        auth.require_feature(user, "listings")
+        import direct_listing
+        return direct_listing.queue_status(s)
+    if path == "catalog/queue":
+        auth.require_feature(user, "products")
+        return catalog_queue.status(s, user, q)
     if path == "catalog/status":
         auth.require_feature(user, "products")
-        return {"sync": catalog_cache.status(sid), "serverTime": int(time.time())}
+        return {"sync": wb_catalog.catalog_status(sid), "serverTime": int(time.time()),
+                "queue":catalog_queue.status(s,user,{"mode":"rows","ids":q.get("ids","")})}
     if path == "catalog":
         auth.require_feature(user, "products")
         raw_cursor = q.get("cursor", "").strip()
         cursor = json.loads(raw_cursor) if raw_cursor else None
         raw_wh = q.get("warehouseId", "").strip()
         wh_id = int(raw_wh) if raw_wh.isdigit() else None
-        return wb_catalog.catalog_page(
+        data = wb_catalog.catalog_page(
             s,
             search=q.get("search", ""),
             limit=int(q.get("limit", 40)),
@@ -1030,6 +1330,10 @@ def _get_api_inner(path, q, sid, user):
             trash=q.get("trash") == "1",
             warehouse_id=wh_id,
         )
+        if not data["trash"]:
+            procurement.attach_catalog_sources(s,user,data["items"])
+        data["queue"] = catalog_queue.status(s,user,{"mode":"rows","ids":",".join(str(r["nmId"]) for r in data["items"])})
+        return data
     if path == "promotions/nomenclatures":
         auth.require_feature(user, "promotions")
         return wb_promotions.promotion_nomenclatures(
@@ -1081,6 +1385,23 @@ def post_api(path, b, user=None):
 
 
 def _post_api_inner(path, b, user):
+    if path == "orders/export":
+        auth.require_feature(user, "orders")
+        if b.get("scope") not in ("matches","page"):
+            raise ValueError("请选择要导出的订单范围。")
+        return _order_results(b, user, export=order_export.columns(b.get("columns")))
+    if path in ("orders/tracking-preview", "orders/tracking"):
+        auth.require_feature(user, "orders")
+        targets, counts = _order_results(b, user, tracking=True)
+        if path == "orders/tracking-preview":
+            return counts
+        if not targets:
+            raise ValueError("所选范围没有符合条件的采购单，请检查筛选条件或勾选已有单号的订单。")
+        owner = auth.tenant_id(user) or 0
+        return workflow.job("拉取采购快递单号", lambda: procurement.pull_tracking(targets, user),
+                            "procurement-tracking-" + str(owner))
+    if path.startswith("procurement/"):
+        return procurement.post(path[12:], b, user)
     tid = auth.tenant_id(user)
     if path == "auth/password":
         if user.get("id") is None:
@@ -1157,7 +1478,14 @@ def _post_api_inner(path, b, user):
                     raise ValueError("老店铺起始日期格式应为 YYYY-MM-DD。")
             v[k] = sv
         if b.get("feishuSecret"):
-            shared.save_feishu(str(b.get("feishuApp", "")).strip(), str(b["feishuSecret"]).strip(), agent_id=tid)
+            from orders_feishu import SheetClient
+            pair = (str(b.get("feishuApp", "")).strip(), str(b["feishuSecret"]).strip())
+            encoded = shared.encode_feishu(*pair)
+            # Test the candidate before committing any change, including URLs and timers.
+            SheetClient(agent_id=tid,credentials=pair)
+            v["feishu_auth"] = encoded
+        elif "feishuApp" in b and str(b["feishuApp"]).strip() != shared.feishu_credentials(agent_id=tid)[0]:
+            raise ValueError("更换飞书应用时，请同时填写 App ID 和 App Secret。")
         if (
             v.get("feishu_url")
             and v["feishu_url"] != shared.setting("feishu_url", agent_id=tid)
@@ -1208,7 +1536,12 @@ def _post_api_inner(path, b, user):
     if path == "sync":
         auth.require_feature(user, "orders", "overview")
         req_stores = b.get("stores") if isinstance(b.get("stores"), list) and b.get("stores") else b.get("store")
-        ids = auth.filter_store_ids(user, req_stores)
+        subjects = _order_subjects(b, user)
+        all_stores = shared.stores()
+        ids = auth.filter_store_ids(user, req_stores, all_stores)
+        if subjects is not None:
+            matching = {s["id"] for s in all_stores if not s["sandbox"] and (s.get("owner_agent_id") or 0) in subjects}
+            ids = [sid for sid in ids if sid in matching]
         if not ids:
             raise ValueError("当前账号名下没有可同步的店铺。")
         do_export = bool(b.get("export", False))
@@ -1220,7 +1553,8 @@ def _post_api_inner(path, b, user):
             if raw_days not in (None, "")
             else (None if do_export else 30)
         )
-        since_val = (shared.setting("purchase_since", agent_id=tid) or None) if do_export else None
+        # A multi-owner export applies each workbook's own cutoff in _effective_cutoff.
+        since_val = (shared.setting("purchase_since", agent_id=tid) or None) if do_export and subjects is None else None
         p_limit = 15 if (history_days and not do_export) else -1
         return workflow.job(
             "同步 FBS 订单",
@@ -1420,6 +1754,12 @@ def _post_api_inner(path, b, user):
             return result.get("detail") or "库存已回查，商品已移入回收站。"
 
         return workflow.job("涉诉商品清零下架", withdraw, "withdraw-%s-%s" % (s["id"], b["nmId"]))
+    if path == "catalog/queue":
+        auth.require_feature(user, "products")
+        return catalog_queue.command(s, user, b)
+    if path == "catalog/purchase":
+        auth.require_feature(user, "products")
+        return procurement.save_catalog_sources(s,user,b)
     if path == "catalog/sync":
         auth.require_feature(user, "products")
         status = catalog_cache.queue(sid)
@@ -1429,9 +1769,11 @@ def _post_api_inner(path, b, user):
         auth.require_feature(user, "products")
         require_write(s, "prices")
         items = b.get("items")
+        if not s["sandbox"]:
+            return catalog_queue.enqueue(s, user, "price", b)
         return workflow.job(
             "批量调价",
-            lambda: wb_catalog.batch_update_prices(s, items)["detail"],
+            lambda: wb_catalog.batch_update_prices(s, items),
             "catalog-prices-%s" % s["id"],
         )
     if path == "catalog/stocks":
@@ -1439,22 +1781,25 @@ def _post_api_inner(path, b, user):
         require_write(s, "marketplace")
         wh_id = b.get("warehouseId")
         updates = b.get("updates")
+        if not s["sandbox"]:
+            return catalog_queue.enqueue(s, user, "stock", b)
         return workflow.job(
             "批量调整仓库库存",
-            lambda: wb_catalog.batch_update_stocks(s, wh_id, updates)["detail"],
-            "catalog-stocks-%s" % s["id"],
+            lambda: wb_catalog.batch_update_stocks(s, wh_id, updates),
+            "catalog-inventory-%s" % s["id"],
         )
     if path == "catalog/trash":
         auth.require_feature(user, "products")
         zero_stocks = bool(b.get("zeroStocks", True))
+        allow_unlisted = b.get("allowUnlisted") is True and zero_stocks
         require_write(s, *(["content", "marketplace"] if zero_stocks else ["content"]))
         nm_ids = b.get("nmIds") or []
         if str(b.get("confirm", "")).strip() not in (str(len(nm_ids)), "确认下架"):
             raise ValueError("请先输入确认数量或“确认下架”后再执行批量下架。")
         return workflow.job(
             "批量下架删除商品",
-            lambda: wb_catalog.batch_trash(s, nm_ids, zero_stocks=zero_stocks)["detail"],
-            "catalog-trash-%s" % s["id"],
+            lambda: wb_catalog.batch_trash(s, nm_ids, zero_stocks=zero_stocks, allow_unlisted=allow_unlisted),
+            "catalog-inventory-%s" % s["id"],
         )
     if path == "catalog/store-prices-preview":
         auth.require_feature(user, "products")
@@ -1479,8 +1824,9 @@ def _post_api_inner(path, b, user):
         term = b.get("search", "")
         return workflow.job(
             "全店批量调价",
-            lambda: wb_catalog.batch_update_store_prices(s, p_mode, p_val, d_mode, d_val, term, preview_only=False)["detail"],
-            "catalog-store-prices-%s" % s["id"],
+            lambda: wb_catalog.batch_update_store_prices(
+                s, p_mode, p_val, d_mode, d_val, term, preview_only=False, preview_key=b.get("previewKey")),
+            "catalog-prices-%s" % s["id"],
         )
     if path == "catalog/recover":
         auth.require_feature(user, "products")
@@ -1488,8 +1834,8 @@ def _post_api_inner(path, b, user):
         nm_ids = b.get("nmIds") or []
         return workflow.job(
             "批量恢复上架",
-            lambda: wb_catalog.batch_recover(s, nm_ids)["detail"],
-            "catalog-recover-%s" % s["id"],
+            lambda: wb_catalog.batch_recover(s, nm_ids),
+            "catalog-inventory-%s" % s["id"],
         )
     if path == "promotions/join":
         auth.require_feature(user, "promotions")
@@ -1765,6 +2111,10 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     query["_host"] = host
                     result = get_api(path, query, user=user)
+            if path == "orders/export" and isinstance(result, bytes):
+                name = datetime.now(workflow.CN).strftime("FBS-orders-%Y%m%d-%H%M%S.xlsx")
+                self.output(200, result, order_export.MIME, {"Content-Disposition": f'attachment; filename="{name}"'})
+                return
             if isinstance(result, bytes):
                 disposition = 'attachment; filename="WB-case-reply.pdf"'
                 if path == "arbitration/proof":
@@ -1812,6 +2162,7 @@ def initialize():
     catalog_cache.init()
     image_cache.init()
     workflow.init()
+    worklog.repair_history()
     customer_schedule.init()
 
 
@@ -1860,7 +2211,7 @@ def _allowed_hosts():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default=os.environ.get("WB_HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=int(os.environ.get("WB_PORT", "18765")))
+    parser.add_argument("--port", type=int, default=18765)
     parser.add_argument("--trust-proxy", action="store_true")
     args = parser.parse_args()
     if args.trust_proxy:

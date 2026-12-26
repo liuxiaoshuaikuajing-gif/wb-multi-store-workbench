@@ -13,7 +13,10 @@ import sqlite3
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from math import ceil
 from pathlib import Path
@@ -101,6 +104,139 @@ def init():
             if col_name not in ev_cols:
                 c.execute(f"ALTER TABLE events ADD COLUMN {col_name} {definition}")
         c.execute("CREATE INDEX IF NOT EXISTS events_actor_idx ON events(user_id,agent_id,id)")
+        c.executescript("""
+            CREATE TABLE IF NOT EXISTS catalog_work_units (
+              id INTEGER PRIMARY KEY, at INTEGER NOT NULL, agent_id INTEGER, user_id INTEGER NOT NULL,
+              actor_name TEXT NOT NULL, actor_role TEXT NOT NULL, store_id TEXT NOT NULL,
+              store_name TEXT NOT NULL, kind TEXT NOT NULL, receipt TEXT NOT NULL,
+              qty INTEGER NOT NULL CHECK(qty>0), UNIQUE(store_id,kind,receipt));
+            CREATE INDEX IF NOT EXISTS catalog_work_actor_time ON catalog_work_units(agent_id,at,user_id);
+            CREATE INDEX IF NOT EXISTS catalog_work_time ON catalog_work_units(at,id);
+            CREATE TABLE IF NOT EXISTS catalog_work_price_tasks (
+              store_id TEXT NOT NULL, task_id INTEGER NOT NULL, expected INTEGER NOT NULL,
+              at INTEGER NOT NULL, agent_id INTEGER, user_id INTEGER NOT NULL, actor_name TEXT NOT NULL,
+              store_name TEXT NOT NULL, due INTEGER NOT NULL, historical INTEGER NOT NULL DEFAULT 0,
+              PRIMARY KEY(store_id,task_id));
+            CREATE INDEX IF NOT EXISTS catalog_work_price_due ON catalog_work_price_tasks(due);
+            CREATE INDEX IF NOT EXISTS catalog_work_price_scope ON catalog_work_price_tasks(agent_id,at);
+            CREATE INDEX IF NOT EXISTS catalog_work_price_time ON catalog_work_price_tasks(at);
+            CREATE TABLE IF NOT EXISTS catalog_work_trash_pending (
+              store_id TEXT NOT NULL, nm INTEGER NOT NULL, operation TEXT NOT NULL, at INTEGER NOT NULL,
+              agent_id INTEGER, user_id INTEGER NOT NULL, actor_name TEXT NOT NULL, store_name TEXT NOT NULL,
+              basis TEXT NOT NULL, edge REAL, due INTEGER NOT NULL, version INTEGER NOT NULL,
+              PRIMARY KEY(store_id,nm,operation));
+            CREATE INDEX IF NOT EXISTS catalog_work_trash_due ON catalog_work_trash_pending(due);
+            CREATE INDEX IF NOT EXISTS catalog_work_trash_scope ON catalog_work_trash_pending(agent_id,at);
+            CREATE INDEX IF NOT EXISTS catalog_work_trash_time ON catalog_work_trash_pending(at);
+        """)
+        if "historical" not in {r[1] for r in c.execute("PRAGMA table_info(catalog_work_price_tasks)")}:
+            c.execute("ALTER TABLE catalog_work_price_tasks ADD COLUMN historical INTEGER NOT NULL DEFAULT 0")
+        if not c.in_transaction:
+            c.execute("BEGIN IMMEDIATE")
+        if "version" not in {r[1] for r in c.execute("PRAGMA table_info(catalog_work_trash_pending)")}:
+            c.execute("ALTER TABLE catalog_work_trash_pending ADD COLUMN version INTEGER NOT NULL DEFAULT 0")
+            # Reconnecting resets checked. A strictly earlier check proves the current credentials
+            # were already in place when the employee submitted the removal.
+            c.execute("""UPDATE catalog_work_trash_pending AS p SET version=coalesce((
+                SELECT s.connection_version FROM stores s WHERE s.id=p.store_id AND s.owner_agent_id IS p.agent_id
+                AND s.sandbox=0 AND s.removed_at IS NULL AND s.created<=p.at
+                AND (s.connection_version=1 OR (s.checked>0 AND s.checked<p.at))),0)""")
+            c.execute("DELETE FROM catalog_work_trash_pending WHERE version=0")
+        c.execute("""CREATE TRIGGER IF NOT EXISTS clear_stale_employee_trash
+            AFTER UPDATE OF connection_version,owner_agent_id,sandbox,removed_at ON stores
+            WHEN OLD.connection_version!=NEW.connection_version OR OLD.owner_agent_id IS NOT NEW.owner_agent_id
+              OR OLD.sandbox!=NEW.sandbox OR OLD.removed_at IS NOT NEW.removed_at
+            BEGIN DELETE FROM catalog_work_trash_pending WHERE store_id=OLD.id; END""")
+        _import_stock_work(c)
+        _import_catalog_receipts(c)
+
+
+def _import_catalog_receipts(conn):
+    marker = "catalog_work_receipt_history_v1"
+    if conn.execute("SELECT 1 FROM settings WHERE key=?", (marker,)).fetchone():
+        return
+    price = re.compile(r"已向「.{1,100}」提交 ([1-9][0-9]{0,4}) 个商品的(批量调价|全店批量调价)（跳过未变更 [0-9]+ 个，任务号 ([1-9][0-9]*(?:, [1-9][0-9]*)*)）。")
+    trash = re.compile(r"已将 ([1-9][0-9]{0,2}) 个商品移入回收站（已确认在回收站 ([0-9]{1,3}) 个；下架前已清零 ([0-9]{1,3}) 个商品的全仓库存）。")
+    pending = {}
+    seen = set()
+    for row in conn.execute("""SELECT e.*,s.name,s.owner_agent_id FROM events e JOIN stores s ON s.id=e.store_id
+            WHERE e.action IN ('批量调价','全店批量调价','批量下架删除商品') AND s.sandbox=0"""):
+        store_name = row["name"] if row["owner_agent_id"]==row["agent_id"] else row["store_id"]
+        actor = (row["at"],row["agent_id"],row["user_id"],row["actor_name"],row["store_id"],store_name)
+        employee = row["actor_role"]=="staff" and row["user_id"] and row["level"]=="info"
+        if row["action"]=="批量下架删除商品":
+            matched = trash.fullmatch(row["detail"])
+            if employee and matched:
+                count, verified, live = map(int, matched.groups())
+                if count<=15 and max(live,verified)==count:
+                    record_catalog_work(conn,actor,"trash","event:"+str(row["id"]),min(live,verified))
+            continue
+        matched = price.fullmatch(row["detail"])
+        # A truncated event can still establish that a task also appeared under another operation.
+        suffix = row["detail"].partition("，任务号 ")[2]
+        ids = [int(v) for v in re.findall(r"[0-9]{1,18}",suffix)]
+        sizes = []
+        if matched and matched[2]==row["action"] and employee:
+            count = int(matched[1])
+            sizes = [min(500,count-offset) for offset in range(0,count,500)]
+        for index, tid in enumerate(ids):
+            key = row["store_id"],tid
+            if key in seen:
+                pending.pop(key,None)
+            elif len(sizes)==len(ids) and tid>0:
+                pending[key] = (*actor,tid,sizes[index],int(time.time()))
+            seen.add(key)
+    conn.executemany("""INSERT OR IGNORE INTO catalog_work_price_tasks
+        (at,agent_id,user_id,actor_name,store_id,store_name,task_id,expected,due,historical)
+        VALUES(?,?,?,?,?,?,?,?,?,1)""", pending.values())
+    conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,'1')",(marker,))
+
+
+def _import_stock_work(conn):
+    marker = "catalog_work_stock_history_v1"
+    if conn.execute("SELECT 1 FROM settings WHERE key=?", (marker,)).fetchone():
+        return
+    pattern = re.compile(r"仓库「.{1,160}」已更新并核对 ([1-9][0-9]{0,3}) 个规格库存（跳过无变化 ([0-9]{1,4}) 个）。")
+    rows = conn.execute("""SELECT e.*,s.name,s.owner_agent_id FROM events e JOIN stores s ON s.id=e.store_id
+            WHERE e.action='批量调整库存' AND e.level='info' AND e.actor_role='staff'
+              AND e.user_id>0 AND s.sandbox=0""")
+    for row in rows:
+        match = pattern.fullmatch(row["detail"])
+        if not match or sum(map(int, match.groups()))>1000:
+            continue
+        store_name = row["name"] if row["owner_agent_id"]==row["agent_id"] else row["store_id"]
+        snapshot = (row["at"],row["agent_id"],row["user_id"],row["actor_name"],row["store_id"],store_name)
+        record_catalog_work(conn, snapshot, "stock", "event:"+str(row["id"]), int(match[1]))
+    conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,'1')", (marker,))
+
+
+def catalog_staff(store):
+    """Capture the initiating employee and seller before a verified operation or delayed receipt."""
+    who = current_actor() or {}
+    uid = who.get("id")
+    if (who.get("role") != "staff" or type(uid) is not int or uid<=0 or store.get("sandbox")
+            or who.get("parentId") != store.get("owner_agent_id")):
+        return None
+    label = str(who.get("displayName") or who.get("username") or "")
+    return (int(time.time()),who.get("parentId"),uid,label[:100],str(store["id"]),str(store["name"])[:100])
+
+
+def record_catalog_work(conn, snapshot, kind, receipt, qty):
+    if snapshot and qty>0:
+        conn.execute("""INSERT OR IGNORE INTO catalog_work_units
+            (at,agent_id,user_id,actor_name,store_id,store_name,actor_role,kind,receipt,qty)
+            VALUES(?,?,?,?,?,?,'staff',?,?,?)""", (*snapshot,kind,receipt,qty))
+
+
+def record_trash_work(conn, actor, nm, card):
+    try:
+        stamp = datetime.fromisoformat(str(card["trashedAt"]).replace("Z","+00:00"))
+        if stamp.tzinfo is None:
+            return
+        stamp = stamp.astimezone(timezone.utc).isoformat(timespec="microseconds")
+    except (KeyError,ValueError,OverflowError):
+        return
+    record_catalog_work(conn,actor,"trash","wb-trash:%s:%s" % (nm,stamp),1)
 
 
 _current_actor_var = contextvars.ContextVar("wb_desk_actor", default=None)
@@ -247,10 +383,14 @@ def reveal_text(blob):
     return _protect(bytes(blob), True).decode("utf-8")
 
 
-def save_feishu(app, secret, agent_id=None):
+def encode_feishu(app, secret):
     if not re.fullmatch(r"cli_[A-Za-z0-9]+", app) or not secret or len(secret) < 12:
         raise ValueError("请检查飞书 App ID 和 App Secret。")
-    set_setting("feishu_auth", base64.b64encode(protect_text(json.dumps([app, secret]))).decode(), agent_id=agent_id)
+    return base64.b64encode(protect_text(json.dumps([app, secret]))).decode()
+
+
+def save_feishu(app, secret, agent_id=None):
+    set_setting("feishu_auth", encode_feishu(app,secret), agent_id=agent_id)
 
 
 def feishu_credentials(agent_id=None):
@@ -293,7 +433,7 @@ def save_store(name, token, checked=False, *, reconnect=True, store_group=None, 
     with WRITE_LOCK, closing(db()) as c, c:
         c.execute("BEGIN IMMEDIATE")
         existing = c.execute(
-            "SELECT removed_at, owner_agent_id FROM stores WHERE id=?", (m["id"],)
+            "SELECT removed_at,owner_agent_id,connection_version FROM stores WHERE id=?", (m["id"],)
         ).fetchone()
         if existing and existing["removed_at"] is None and existing["owner_agent_id"] != agent_val:
             raise ValueError("该 WB 店铺已被其他主体接入，请勿重复绑定。")
@@ -322,6 +462,12 @@ def save_store(name, token, checked=False, *, reconnect=True, store_group=None, 
                 int(reconnect),
             ),
         )
+        if (existing and checked and existing["owner_agent_id"] == agent_val
+                and (existing["removed_at"] is None or reconnect)
+                and not m["sandbox"] and not m["readonly"] and m["scopes"] & 26 == 26
+                and c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='direct_listings'").fetchone()):
+            import direct_listing
+            direct_listing.renew_connection(c,m["id"],existing)
     return m["id"]
 
 
@@ -544,8 +690,70 @@ def check_store(s):
     return response.get("tradeMark") or response.get("name") or "WB 店铺"
 
 
+def read_credential_file(path):
+    raw = path.read_bytes()
+    for enc in ("utf-8-sig", "utf-16", "gb18030"):
+        try:
+            s = raw.decode(enc)
+            if "\0" not in s:
+                return s
+        except UnicodeError:
+            pass
+    raise ValueError("凭据文件编码无法识别。")
+
+
+def _xlsx_pairs(path):
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    with zipfile.ZipFile(path) as f:
+        strings = []
+        if "xl/sharedStrings.xml" in f.namelist():
+            strings = [
+                "".join(t.text or "" for t in n.iter(ns + "t"))
+                for n in ET.fromstring(f.read("xl/sharedStrings.xml"))
+            ]
+        for row in ET.fromstring(f.read("xl/worksheets/sheet1.xml")).iter(ns + "row"):
+            values = {}
+            for cell in row.findall(ns + "c"):
+                pos = re.sub(r"\d+", "", cell.get("r", ""))
+                val = cell.findtext(ns + "v", "")
+                if cell.get("t") == "s":
+                    val = strings[int(val)] if val else ""
+                if cell.get("t") == "inlineStr":
+                    val = "".join(t.text or "" for t in cell.iter(ns + "t"))
+                values[pos] = val.strip()
+            if TOKEN_RE.fullmatch(values.get("B", "")):
+                yield values.get("A", "WB 店铺"), values["B"]
+
+
 def bootstrap():
-    """Mark a fresh database as initialized; stores and Feishu credentials are configured via the Web UI."""
+    """Read only the files already identified by the owner in this workspace's setup."""
     if setting("bootstrapped") or os.environ.get("WB_WORKBENCH_NO_IMPORT"):
         return
+    desktop = Path("D:/Desktop")
+    pairs = []
+    book = desktop / "店铺与API接口对照表.xlsx"
+    if book.exists():
+        pairs.extend(_xlsx_pairs(book))
+    for filename, label in (("测试多店铺工作台.txt", "WB 测试店铺"), ("WB测试沙盒.txt", "WB 测试沙盒")):
+        path = desktop / filename
+        if path.is_file():
+            matches = TOKEN_RE.findall(read_credential_file(path))
+            if len(matches) == 1:
+                pairs.append((label, matches[0]))
+    names = {}
+    for name, token in pairs:
+        try:
+            sid = token_meta(token)["id"]
+            names.setdefault(sid, name)
+            save_store(names[sid], token, reconnect=False)
+        except ValueError as exc:
+            event("跳过无法导入的店铺", short_error(exc), level="warning")
+    fei = desktop / "飞书智能体.txt"
+    if fei.is_file():
+        s = read_credential_file(fei)
+        aid = re.search(r"cli_[A-Za-z0-9]+", s)
+        sec = re.search(r"(?i)app\s*secret\s*[：:=\s]+([A-Za-z0-9_.-]+)", s)
+        if aid and sec:
+            save_feishu(aid.group(), sec.group(1))
     set_setting("bootstrapped", "1")
+    event("载入本机配置", "已接入 %d 个店铺及沙盒账户" % len(stores()))

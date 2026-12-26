@@ -142,7 +142,6 @@ class OrderTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         shared.init()
-        shared.set_setting("feishu_url", "https://test.feishu.cn/wiki/TESTBOOK")
         jobs.init_db()
         with sheets._CF_LOCK:
             sheets._CF_ENSURED.clear()
@@ -391,6 +390,41 @@ class OrderTests(unittest.TestCase):
             jobs.sync_feishu()
             self.assertEqual(jobs.list_orders("A")[0]["warning"], "待填成本")
             self.assertEqual([fake.cells[store_col, r] for r in (2, 3)], ["一号店", "二号店"])
+
+    def test_clock_adds_rows_only_at_daily_time_even_with_local_refresh_and_cost_polling(self):
+        import workflow
+        from datetime import timedelta
+
+        self.connect_production_stores("A")
+        store = dict(self.store, connection_version=1, owner_agent_id=None)
+        fake = FakeSheet()
+        order_col = next(i for i, (k, _) in enumerate(sheets.FIELDS) if k == "order_id")
+        slot = datetime.now(workflow.CN).replace(hour=8, minute=0, second=0, microsecond=0)
+        workflow.save_settings({"schedule_enabled":"1", "daily_time":"08:00", "cost_interval":"2"},
+                               slot - timedelta(hours=1))
+        self.item["createdAt"] = (slot - timedelta(minutes=10)).isoformat()
+        jobs._intake_page(store, [self.item], jobs._result())
+
+        def sheet_ids():
+            return [v for (col,row),v in sorted(fake.cells.items()) if col == order_col and row > 1]
+
+        with patch.object(workflow,"datetime",wraps=datetime) as clock, \
+             patch.object(workflow,"job",side_effect=lambda label,fn,key:fn()), \
+             patch.object(shared,"store",return_value=store), patch.object(shared,"stores",return_value=[store]), \
+             patch.object(jobs,"_collect"), patch.object(jobs,"_photos"), patch.object(jobs,"_match_prices"), \
+             patch.object(shared,"wb",side_effect=self.fake_wb), patch.object(sheets,"SheetClient",return_value=fake):
+            clock.now.return_value = slot
+            workflow.purchase_tick()
+            self.assertEqual(sheet_ids(), ["112"])
+            jobs._intake_page(store, [dict(self.item,id=113,rid="F-2",
+                                            createdAt=(slot + timedelta(minutes=1)).isoformat())], jobs._result())
+            for minutes in (2, 15, 30, 60, 600, 1439):
+                clock.now.return_value = slot + timedelta(minutes=minutes)
+                workflow.purchase_tick()
+                self.assertEqual(sheet_ids(), ["112"])
+            clock.now.return_value = slot + timedelta(days=1)
+            workflow.purchase_tick()
+            self.assertEqual(sheet_ids(), ["112", "113"])
 
     def test_reconcile_checks_actual_rows_status_and_scope_before_sorted_images(self):
         from feishu_order_sort import sort_orders
@@ -645,6 +679,9 @@ class OrderTests(unittest.TestCase):
         self.assertEqual((result["inserted"], result["matched"], result["errors"]), (1, 1, []))
         self.assertTrue(result["warnings"])
         self.assertTrue(any(issue["item"] == "333" for issue in jobs.list_sync_issues()))
+        with patch.object(jobs, "_wb") as wb:
+            jobs._photos(self.store, jobs._result(), limit=4)
+            wb.assert_not_called()
         self.pull()
         self.assertTrue(jobs.list_orders("A")[0]["image_url"])
         self.assertFalse(jobs.list_sync_issues())
@@ -695,6 +732,50 @@ class OrderTests(unittest.TestCase):
             fake.tab = None
             self.assertTrue(jobs.poll_costs()["errors"])
             self.assertIsNone(fake.tab)
+
+    def test_cost_read_ignores_only_absent_canceled_or_pre_start_rows(self):
+        self.pull()
+        with jobs.database() as conn:
+            conn.execute("""INSERT INTO stores(id,name,credential,sandbox,readonly,scopes,expires,created)
+                            VALUES('A','A',x'01',0,1,0,0,0)""")
+        fake = FakeSheet()
+        with patch.object(sheets, "SheetClient", return_value=fake), patch.object(
+                sheets, "image_bytes", return_value=(b"PNG", "png")):
+            self.assertFalse(jobs.sync_feishu("A")["errors"])
+            shared.set_setting("purchase_since", "2025-01-01")
+            with jobs.database() as conn:
+                conn.execute("UPDATE wb_orders SET created_at='2024-12-30T00:00:00.000+08:00' WHERE order_id='112'")
+                conn.executemany("""INSERT INTO wb_orders(store_id,store_name,order_id,article,nm_id,created_at,
+                                    sheet_managed,is_canceled) VALUES('A','一号店',?,'A-1','333',?,1,?)""",
+                                 [("113", "2024-12-31T12:00:00.000+08:00", 0),
+                                  ("114", "2025-01-01T12:00:00.000+08:00", 1),
+                                  ("115", "2025-01-01T12:00:00.000+08:00", 0)])
+            fake.cells[3,2] = "2024-12-30 00:00:00"
+            fake.cells[4,2] = 16.5
+            jobs._issue("A", "成本回读", "113", "采购表中找不到已导出订单")
+            result = jobs.poll_costs(["A"])
+            self.assertEqual(1, result["costs_read"])
+            self.assertEqual(1, len(result["errors"]))
+            with jobs.database() as conn:
+                self.assertEqual("16.5", conn.execute("SELECT cost FROM wb_orders WHERE order_id='112'").fetchone()[0])
+                self.assertEqual(["115"], [r[0] for r in conn.execute(
+                    "SELECT item FROM order_sync_issues WHERE stage='成本回读'")])
+
+    def test_fast_sheet_read_uses_only_exact_additions_and_own_ratio(self):
+        sh = sheets.BusinessSheet(FakeSheet())
+        formula = sheets._formula_cells(sh, 2)["ratio"]
+        raw = [[112, None, 10, None, "=0.10+0.20+1", formula], [None] * 5 + [sheets._formula_cells(sh, 3)["ratio"]["text"]]]
+        with patch.object(sh, "read", return_value=raw) as read:
+            rows = sh._order_block("A2:N3", 2)
+            read.assert_called_once_with("A2:N3", formulas=True)
+        self.assertEqual(["1.30", 13.0], rows[0][4:])
+        self.assertEqual("=0.10+0.20+1", raw[0][4])
+        self.assertIsNone(rows[1][5])
+        for other in ("=1+E4", "=SUM(1,2)", "=1-2", "=2*3", "=1+2+3.00009", "=1+function()"):
+            computed = [[113, None, 15, None, 7]]
+            with patch.object(sh, "read", side_effect=[[[112, None, 10, None, other]], computed]) as read:
+                self.assertEqual(sh._order_block("A2:N2", 2), computed)
+                self.assertEqual(read.call_count, 2)
 
     def test_threshold_boundaries(self):
         self.assertEqual(
@@ -786,6 +867,18 @@ class OrderTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 sheets._get_bytes(req, 100)
         self.assertEqual(send.call_count, 1)
+
+    def test_feishu_timeout_retries_read_once_but_not_write(self):
+        client = sheets.SheetClient.__new__(sheets.SheetClient)
+        client.token = "example"
+        with patch.object(sheets, "_get_bytes", side_effect=[TimeoutError(), b'{"code":0}']) as send, \
+                patch.object(sheets.time, "sleep"):
+            self.assertEqual(0, client.request("/open-apis/sheets/v2/spreadsheets/test/values/range")["code"])
+            self.assertEqual(send.call_count, 2)
+        with patch.object(sheets, "_get_bytes", side_effect=TimeoutError()) as send:
+            with self.assertRaises(sheets.FeishuError):
+                client.request("/open-apis/sheets/v2/spreadsheets/test/values_batch_update", "POST", {})
+            self.assertEqual(send.call_count, 1)
 
     def test_invalid_feishu_secret_is_reported_without_echoing_credentials(self):
         with patch.object(shared, "feishu_credentials", return_value=("cli_example", "secret-example")), patch.object(
@@ -1042,6 +1135,13 @@ class OrderTests(unittest.TestCase):
             self.assertFalse(jobs.sync_feishu()["errors"])
             self.assertEqual(fake.cells.get((cols["purchase_url"], 4)), "https://mobile.yangkeduo.com/goods.html?s2=1")
 
+            rich = [{"type":"url", "text":"拼多多商品",
+                     "link":"https://mobile.yangkeduo.com/goods.html?goods_id=100&ps=xyz"}]
+            fake.cells[(cols["purchase_url"], 4)] = rich
+            self.assertFalse(jobs.poll_costs()["errors"])
+            self.assertEqual(jobs.purchase_link_map(["S2"])[("S2","ART-1")], rich[0]["link"])
+            self.assertEqual(fake.cells[(cols["purchase_url"],4)], rich)
+
             # Buyer overrides row 2 with a custom link; re-sync must NEVER overwrite it.
             fake.cells[(cols["purchase_url"], 2)] = "https://custom.link/override"
             self.assertFalse(jobs.sync_feishu()["errors"])
@@ -1242,7 +1342,7 @@ class OrderTests(unittest.TestCase):
         client.token = "t-tok"
         with patch.object(sheets, "_get_bytes", side_effect=fake_get_bytes):
             with self.assertRaises(FeishuError) as ctx:
-                client.resolve("https://test.feishu.cn/wiki/TESTBOOK?sheet=Sheet1")
+                client.resolve("https://test.feishu.cn/wiki/DemoWikiToken?sheet=DEMO01")
         self.assertIn("99991672", str(ctx.exception))
         self.assertIn("wiki:wiki:readonly", str(ctx.exception))
 
@@ -1303,6 +1403,68 @@ class OrderTests(unittest.TestCase):
             failed = jobs.sync_feishu(**args)
             self.assertTrue(any("不一致" in msg for msg in failed["errors"]))
             self.assertFalse(any("/values_batch_update" in p for p in fake.endpoint_calls[count:]))
+
+    def test_verified_two_header_repair_retains_other_cells_and_accepts_matching_ratio(self):
+        self.connect_production_stores("A")
+        shared.set_setting("feishu_old_url", "https://test.feishu.cn/sheets/OLD")
+        with jobs.database() as db:
+            db.execute("UPDATE stores SET store_group='old' WHERE id='A'")
+            db.execute("INSERT INTO wb_warehouses VALUES('A','51','仓库甲',1)")
+        fake = FakeSheet()
+        def add(n):
+            jobs._intake_page(self.store,[dict(self.item,id=n,warehouseId=51)],jobs._result())
+        with patch.object(sheets,"SheetClient",return_value=fake),patch.object(jobs,"_wb",self.fake_wb):
+            for n in [101,102,103]:
+                add(n)
+            self.assertEqual(jobs.sync_feishu("A")["inserted"],3)
+            fake.cells[0,1] = 102
+            fake.cells[6,1] = "qaQQWS"
+            fake.cells[17,1] = "克重"
+            fake.cells[17,2] = "37g"
+            fake.cells[4,2] = 9.9
+            fake.cells[13,2] = "手写规格"
+            add(104)
+            with patch.object(shared,"store",return_value=dict(self.store,connection_version=1,store_group="old")):
+                sh = sheets.BusinessSheet(fake,existing_only=True,group="old")
+                formula = sheets._formula_cells(sh,5)["ratio"]["text"]
+                fake.cells[5,5] = formula
+                # The values endpoint renders the ratio as empty until the cost is known.
+                orig_read = sheets.BusinessSheet.read
+                def read(obj, span, *, formulas=False):
+                    got = orig_read(obj,span,formulas=formulas)
+                    if not formulas:
+                        for row in got:
+                            for i,x in enumerate(row):
+                                if x == formula:
+                                    row[i] = ""
+                    return got
+                with patch.object(sheets.BusinessSheet,"read",read):
+                    result = jobs.reconcile_feishu(["A"])
+            self.assertEqual(result["inserted"],1,result["errors"])
+            self.assertEqual((fake.cells[0,1],fake.cells[6,1]),("FBS订单编号","仓库"))
+            self.assertEqual((fake.cells[17,1],fake.cells[17,2]),("克重","37g"))
+            self.assertEqual((fake.cells[4,2],fake.cells[13,2]),(9.9,"手写规格"))
+            self.assertEqual(fake.cells[0,5],"104")
+            self.assertEqual(sheets._cell(fake.cells[5,5]) if isinstance(fake.cells[5,5],str)
+                             else fake.cells[5,5]["text"],formula)
+            self.assertEqual(jobs.reconcile_feishu(["A"])["inserted"],0)
+
+    def test_only_matching_ratio_can_be_reused_and_unverified_header_is_protected(self):
+        self.connect_production_stores("A")
+        with jobs.database() as db:
+            db.execute("UPDATE stores SET store_group='old' WHERE id='A'")
+        shared.set_setting("feishu_old_url","https://test.feishu.cn/sheets/OLD")
+        fake = FakeSheet()
+        sh = sheets.BusinessSheet(fake,group="old")
+        for col,value in ((5,"=1+1"),(5,sheets._formula_cells(sh,3)["ratio"]["text"]),(4,0),(17,"备注")):
+            fake.cells[col,2] = value
+            with self.assertRaises(sheets.FeishuError):
+                sh.check_append_space(2,2)
+            del fake.cells[col,2]
+        fake.cells[0,1],fake.cells[6,1] = 999,"QQ"
+        with self.assertRaises(sheets.FeishuError):
+            sheets.BusinessSheet(fake,group="old")
+        self.assertEqual((fake.cells[0,1],fake.cells[6,1]),(999,"QQ"))
 
     def test_failed_new_workbook_does_not_block_old_and_unverified_write_is_not_acknowledged(self):
         self.connect_production_stores("A", "B")

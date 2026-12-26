@@ -259,6 +259,26 @@ class DailyDiscountTests(unittest.TestCase):
             {1: True, 3: True},
         )
 
+    def test_next_scheduled_run_restores_a_discount_raised_in_wb(self):
+        self.save(["A"], ["ABC-4"])
+        self.run_day()
+        self.assertEqual(self.states("A")[4], "已生效")
+        self.assertEqual(self.writes, [])
+
+        self.prices["A"][4][1] = 60
+        self.prices["A"][6][1] = 60  # Outside the configured prefix.
+        sample = daily.preview(self.shops["A"], ["ABC-4"])["items"][0]
+        self.assertEqual((sample["currentDiscount"], sample["nextDiscount"]), (60, 49))
+        self.run_day(offset=86400)
+        self.assertEqual(self.writes, [("A", {4: 49})])
+        self.assertEqual(self.states("A")[4], "已受理")
+
+        self.prices["A"][4][1] = 49
+        self.run_day(offset=86400 + 600)
+        self.assertEqual(self.states("A")[4], "已生效")
+        self.run_day(offset=2 * 86400)
+        self.assertEqual(len(self.writes), 1)
+
     def test_unconfirmed_intermediate_or_mismatched_net_cannot_advance(self):
         self.save(["A"], ["ABC-1"])
         self.run_day()

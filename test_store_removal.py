@@ -19,10 +19,9 @@ import workflow
 
 
 def fixture_token(seller, signature="old"):
-    header = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
     payload = {"sid": seller, "acc": 1, "t": False, "s": 138, "exp": 4_000_000_000}
     segment = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
-    return header + "." + segment + "." + signature
+    return "eyJ9." + segment + "." + signature
 
 
 class StoreRemovalTests(unittest.TestCase):
@@ -43,7 +42,6 @@ class StoreRemovalTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         app.initialize()
-        shared.set_setting("feishu_url", "https://test.feishu.cn/wiki/TESTBOOK")
         self.a = shared.save_store("测试甲", fixture_token("A"))
         self.b = shared.save_store("测试乙", fixture_token("B"))
         self.store_a = shared.store(self.a)

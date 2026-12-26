@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import shared
 import catalog_cache
+import customer_schedule
 import orders_sync
 import wb_ops
 import workflow
@@ -176,6 +177,72 @@ class DirectListingTests(unittest.TestCase):
         with closing(shared.db()) as c:
             return c.execute("SELECT stage FROM listings").fetchone()[0]
 
+    def test_group_create_and_initial_inventory_keep_each_card_and_size(self):
+        import json
+        for suffix in ("A","B"):
+            self.goods["offer_id"] = "PRODUCT-"+suffix
+            self.assertEqual(self.publish()["kind"],"accepted")
+        cards = {}
+        def grouped(store,area,path,method="GET",body=None,**kw):
+            if path=="/content/v2/barcodes":
+                self.assertEqual(body["count"],4)
+                return {"data":["211","212","213","214"]}
+            if path=="/content/v2/cards/upload":
+                self.writes.append(("create",body))
+                for index, group in enumerate(body):
+                    self.assertEqual(len(group["variants"]),1)
+                    v = group["variants"][0]
+                    cards[123+index]={"nmID":123+index,"vendorCode":v["vendorCode"],
+                        "sizes":[dict(x,chrtID=10+index*2+i) for i,x in enumerate(v["sizes"])],
+                        "photos":[{"big":"1"},{"big":"2"}]}
+                return {"error":False}
+            if path=="/content/v2/get/cards/list" and cards:
+                return {"cards":list(cards.values())}
+            return self.wb(store,area,path,method,body,**kw)
+        with patch.object(wb_ops,"wb",side_effect=grouped):
+            with closing(shared.db()) as db, db:
+                self.assertEqual(db.execute("SELECT min(due-step_at) FROM direct_listings").fetchone()[0],30)
+                db.execute("UPDATE direct_listings SET due=0")
+            direct.run_one(batch=True)
+            self.assertEqual(len(self.writes),1)
+            self.assertEqual(len(cards),2)
+            with closing(shared.db()) as db,db:
+                self.assertEqual([json.loads(r[0]) for r in db.execute("SELECT barcodes FROM direct_listings ORDER BY id")],
+                                 [["211","212"],["213","214"]])
+                db.execute("UPDATE listings SET nm=id+122")
+                db.execute("UPDATE direct_listings SET phase='stock',price_verified=?,due=0",(int(time.time()),))
+            self.stocks = dict.fromkeys(range(10,14),0)
+            direct.run_one(batch=True)
+            self.assertEqual(len(self.writes),2)
+            self.assertEqual(self.stocks,dict.fromkeys(range(10,14),8))
+            with closing(shared.db()) as db,db:
+                db.execute("UPDATE direct_listings SET due=0")
+            direct.run_one(batch=True)
+            self.assertEqual(len(self.writes),2)
+            with closing(shared.db()) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM direct_listings WHERE phase='done'").fetchone()[0],2)
+
+    def test_bulk_ambiguous_create_is_read_only_on_restart(self):
+        for suffix in ("A","B"):
+            self.goods["offer_id"]="product-"+suffix
+            self.publish()
+        def fail(store,area,path,method="GET",body=None,**kwargs):
+            if path.endswith("/barcodes"):
+                return {"data":["a","b","c","d"]}
+            if path.endswith("/cards/upload"):
+                self.writes.append(("send",body))
+                raise shared.WBError("no reply",500)
+            return self.wb(store,area,path,method,body,**kwargs)
+        with closing(shared.db()) as db,db:
+            db.execute("UPDATE direct_listings SET due=0")
+        with patch.object(wb_ops,"wb",side_effect=fail):
+            direct.run_one(batch=True)
+            workflow.init()
+            self.advance(2)
+        self.assertEqual(len(self.writes),1)
+        with closing(shared.db()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM direct_listings WHERE phase='card'").fetchone()[0],2)
+
     def test_batch_preserves_order_and_verifies_all_sizes_before_stock(self):
         self.assertEqual(workflow.bridge("session", self.session, {"shopId": "a"})["route"], "wb-direct")
         self.assertEqual(len(workflow.bridge("warehouses", self.session, {"shopId": "a"})["warehouses"]), 1)
@@ -198,6 +265,49 @@ class DirectListingTests(unittest.TestCase):
         self.advance(5)
         self.assertEqual(self.stocks, {10: 8, 11: 8})
         self.assertEqual(self.stage(), "上架完成")
+
+    def test_legacy_weight_fields_are_removed_but_net_weight_and_dimensions_remain(self):
+        rows = [
+            {"charcID": 1, "name": "Вес с упаковкой (кг)", "required": True},
+            {"charcID": 2, "name": "Вес товара с упаковкой (г)", "required": True},
+            {"charcID": 3, "name": "Вес товара без упаковки (г)", "charcType": 4},
+        ]
+        item = {"subject": 19, "options": [{"name": r["name"], "value": "36"} for r in rows]}
+        with patch.object(wb_ops, "wb", return_value={"data": rows}) as remote:
+            for _ in range(2):
+                self.assertEqual(direct._characteristics(self.store, item), [{"id": 3, "value": 36}])
+            self.assertEqual(remote.call_count, 1)
+            direct._characteristics(dict(self.store, connection_version=2), item)
+            self.assertEqual(remote.call_count, 2)
+        self.publish()
+        self.advance()
+        self.assertEqual(self.writes[0][1][0]["variants"][0]["dimensions"]["weightBrutto"], 0.12)
+
+    def test_ready_stock_precedes_more_creation_and_manual_zero_is_not_replenished(self):
+        self.empty_stock_pending()
+        self.goods["offer_id"] = "NEXT"
+        self.publish()
+        with closing(shared.db()) as c, c:
+            c.execute("UPDATE direct_listing_limits SET next_create=0,since_prepare=4")
+            c.execute("""INSERT INTO catalog_stock_checks(receipt,store_id,warehouse,warehouse_name,
+              version,created,due,store_name,actor_name,skipped) VALUES('user','a',11,'FBS',1,1,1,'A','A',0)""")
+            c.execute("INSERT INTO catalog_stock_targets VALUES ('user',10,0,10,0,'ok',1)")
+        self.advance()
+        self.assertEqual(self.stage(), "待复核")
+        self.assertEqual([k for k,_ in self.writes], ["create","media"])
+        status = direct.queue_status(self.store)
+        self.assertEqual(status["review"], 1)
+        self.assertEqual(status["counts"], {"prepare": 1})
+        self.assertEqual(direct.queue_status(dict(self.store, connection_version=2))["review"], 0)
+
+    def test_daily_create_cap_holds_only_new_drafts(self):
+        self.create_error = shared.WBError("Today you have already used up your daily limit",400)
+        self.publish()
+        self.advance(2)
+        status = direct.queue_status(self.store)
+        self.assertEqual(status["counts"], {"prepare":1})
+        self.assertGreater(status["waits"]["create"], time.time()+3500)
+        self.assertEqual([k for k,_ in self.writes], ["create"])
 
     def test_ambiguous_creation_never_resends_or_adopts_a_collision(self):
         self.create_error = shared.WBError("连接超时")
@@ -434,6 +544,109 @@ class DirectListingTests(unittest.TestCase):
         self.advance(2)
         self.assertEqual(self.stage(), "建卡失败")
         self.assertEqual([k for k, _ in self.writes], ["create"])
+
+    def reconnect(self, owner=None, checked=True):
+        meta=dict(id="a",scopes=26,expires=int(time.time())+6000,sandbox=False,readonly=False)
+        with patch.object(shared,"token_meta",return_value=meta):
+            shared.save_store("同一卖家","test",checked=checked,owner_agent_id=owner)
+        self.store=shared.stores()[0]
+        with closing(shared.db()) as c:
+            direct._apply_renewals(c,int(time.time()))
+
+    def test_verified_reconnect_continues_after_card_without_recreating_or_reusing_quote(self):
+        customer_schedule.init()
+        self.publish()
+        self.advance(2)
+        self.assertEqual(self.stage(),direct.STAGES["media"])
+        shared.remove_store("a")
+        with patch.object(shared,"store",side_effect=ValueError("removed")):
+            self.advance()
+        self.assertEqual(self.stage(),"待复核")
+        self.reconnect()
+        self.assertEqual(self.stage(),direct.STAGES["media"])
+        self.price={"nmID":123,"currencyIsoCode4217":"CNY","sizes":[{"sizeID":10,"price":110},{"sizeID":11,"price":220}]}
+        self.advance(8)
+        self.assertEqual(self.stage(),"上架完成")
+        self.assertEqual([w[0] for w in self.writes],["create","media","stock"])
+
+    def test_reconnect_after_stock_submission_only_reads_and_never_restocks(self):
+        self.publish()
+        self.price={"nmID":123,"currencyIsoCode4217":"CNY","sizes":[{"sizeID":10,"price":110},{"sizeID":11,"price":220}]}
+        self.advance(6)
+        self.assertEqual(self.stage(),direct.STAGES["read_stock"])
+        self.stocks={10:0,11:0}
+        self.reconnect()
+        self.advance(3)
+        self.assertEqual(self.stage(),direct.STAGES["read_stock"])
+        self.assertEqual(sum(w[0]=="stock" for w in self.writes),1)
+
+    def test_media_ack_can_verify_price_in_one_turn_but_never_writes_stock_without_checks(self):
+        self.publish()
+        self.advance(3)
+        self.price={"nmID":123,"currencyIsoCode4217":"CNY","sizes":[{"sizeID":10,"price":110},{"sizeID":11,"price":220}]}
+        with closing(shared.db()) as c,c:
+            c.execute("UPDATE direct_listings SET due=0")
+        direct.run_one(batch=True)
+        self.assertEqual(self.stage(),direct.STAGES["stock"])
+        catalog_cache.put("a","stock:11",{10:4},int(time.time()))
+        self.advance(2)
+        self.assertEqual(self.stage(),"待复核")
+        self.assertEqual([w[0] for w in self.writes],["create","media"])
+
+    def test_rechecking_missing_photos_does_not_starve_uploads(self):
+        with closing(shared.db()) as c,c:
+            for i,phase in enumerate(["read_media"]*6+["media","media","stock"]):
+                lid=c.execute("INSERT INTO listings(store_id,vendor,created,updated,stage) VALUES('a',?,0,0,?)",
+                              (str(i),phase)).lastrowid
+                c.execute("INSERT INTO direct_listings(id,revision,intent,phase,due,step_at) VALUES(?,1,'{}',?,0,0)",
+                          (lid,phase))
+        seen=[]
+        def finish(job):
+            seen.append(job["phase"])
+            direct._save(job,"done","ok",None)
+        with patch.object(direct,"_step",side_effect=finish):
+            for _ in range(6):
+                direct.run_one()
+        self.assertEqual(seen[0],"stock")
+        self.assertEqual(seen.count("media"),2)
+        self.assertEqual(seen.count("read_media"),3)
+
+    def test_unverified_access_never_renews_old_queue(self):
+        self.publish()
+        self.advance(2)
+        self.reconnect(checked=False)
+        self.advance()
+        self.assertEqual(self.stage(),"待复核")
+        self.assertEqual([w[0] for w in self.writes],["create"])
+
+    def test_reconnect_does_not_adopt_other_owner(self):
+        customer_schedule.init()
+        self.publish()
+        self.advance(2)
+        shared.remove_store("a")
+        self.reconnect(owner=7)
+        self.advance(3)
+        self.assertEqual([w[0] for w in self.writes],["create"])
+        with closing(shared.db()) as c:
+            self.assertEqual(c.execute("SELECT revision FROM direct_listings").fetchone()[0],1)
+
+    def test_renewal_waits_for_inflight_and_respects_old_manual_zero(self):
+        self.publish()
+        self.price={"nmID":123,"currencyIsoCode4217":"CNY","sizes":[{"sizeID":10,"price":110},{"sizeID":11,"price":220}]}
+        self.advance(5)
+        with closing(shared.db()) as c,c:
+            c.execute("UPDATE direct_listings SET lease='worker',lease_until=?",(int(time.time())+60,))
+            c.execute("""INSERT INTO catalog_stock_checks(receipt,store_id,warehouse,warehouse_name,
+              version,created,due,store_name,actor_name,skipped) VALUES('user','a',11,'FBS',1,1,1,'A','A',0)""")
+            c.execute("INSERT INTO catalog_stock_targets VALUES ('user',10,0,10,0,'ok',1)")
+        self.reconnect()
+        with closing(shared.db()) as c:
+            self.assertEqual(tuple(c.execute("SELECT revision,renew_to,lease FROM direct_listings").fetchone()),(1,2,"worker"))
+            direct._apply_renewals(c,int(time.time())+120)
+            self.assertEqual(tuple(c.execute("SELECT revision,renew_to FROM direct_listings").fetchone()),(2,0))
+        self.advance(2)
+        self.assertEqual(self.stage(),"待复核")
+        self.assertNotIn("stock",[w[0] for w in self.writes])
 
     def test_existing_wb_card_is_skipped_and_store_reconnect_stops_work(self):
         self.card = {"nmID": 85, "vendorCode": "PRODUCT-1"}

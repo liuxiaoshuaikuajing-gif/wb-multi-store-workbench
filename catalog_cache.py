@@ -42,6 +42,16 @@ def init():
                 store_id TEXT NOT NULL, nm INTEGER NOT NULL, trash INTEGER NOT NULL, search TEXT NOT NULL,
                 payload TEXT NOT NULL, observed INTEGER NOT NULL, PRIMARY KEY(store_id,nm)
             );
+            CREATE TRIGGER IF NOT EXISTS catalog_reset_incomplete_scan
+            AFTER UPDATE OF connection_version,owner_agent_id ON stores
+            WHEN OLD.connection_version<>NEW.connection_version OR OLD.owner_agent_id IS NOT NEW.owner_agent_id
+            BEGIN
+                DELETE FROM catalog_card_scan WHERE store_id=NEW.id;
+                DELETE FROM catalog_staged_cards WHERE store_id=NEW.id;
+                UPDATE catalog_sync SET revision=revision+1,phase='cards',due=0,after_nm=0 WHERE store_id=NEW.id;
+                DELETE FROM catalog_cards WHERE store_id=NEW.id AND OLD.owner_agent_id IS NOT NEW.owner_agent_id;
+                DELETE FROM catalog_readings WHERE store_id=NEW.id AND OLD.owner_agent_id IS NOT NEW.owner_agent_id;
+            END;
         """)
 
 
@@ -100,6 +110,9 @@ def put(sid, kind, values, observed):
     if not values:
         return
     with closing(shared.db()) as db, db:
+        if kind.startswith("stock:"):
+            put_stock(db,sid,kind,values,observed)
+            return
         db.executemany("""INSERT INTO catalog_readings VALUES(?,?,?,?,?)
             ON CONFLICT(store_id,kind,item) DO UPDATE SET payload=excluded.payload,observed=excluded.observed
             WHERE excluded.observed>=catalog_readings.observed""",
@@ -107,6 +120,41 @@ def put(sid, kind, values, observed):
         if kind == 'price':
             db.executemany("""DELETE FROM catalog_readings WHERE store_id=? AND kind='retryPrice'
                               AND item=? AND observed<=?""", ((sid, nm, observed) for nm in values))
+
+
+def put_stock(db, sid, kind, amounts, observed):
+    """Store the latest response separately from the last explicit quantity for missing-row checks."""
+    known = "known-"+kind
+    upsert = """INSERT INTO catalog_readings VALUES(?,?,?,?,?)
+        ON CONFLICT(store_id,kind,item) DO UPDATE SET payload=excluded.payload,observed=excluded.observed
+        WHERE excluded.observed>=catalog_readings.observed"""
+    # Promote a legacy numeric cache entry before replacing its current reading with an omission.
+    missing = [cid for cid,qty in amounts.items() if qty is None]
+    for start in range(0,len(missing),500):
+        group = missing[start:start+500]
+        placeholders = ",".join("?" for _ in group)
+        db.execute("""INSERT INTO catalog_readings
+            SELECT store_id,?,item,payload,observed FROM catalog_readings WHERE store_id=? AND kind=?
+              AND payload!='null' AND item IN (""" + placeholders + """)
+            ON CONFLICT(store_id,kind,item) DO UPDATE SET payload=excluded.payload,observed=excluded.observed
+            WHERE excluded.observed>=catalog_readings.observed""",(known,sid,kind,*group))
+    db.executemany(upsert,((sid,known,cid,str(qty),observed) for cid,qty in amounts.items() if qty is not None))
+    db.executemany(upsert,((sid,kind,cid,"null" if qty is None else str(qty),observed) for cid,qty in amounts.items()))
+    zeros = [cid for cid,qty in amounts.items() if qty==0]
+    for start in range(0,len(zeros),500):
+        group = zeros[start:start+500]
+        db.execute("""DELETE FROM catalog_readings WHERE store_id=? AND kind=? AND observed<=?
+                   AND item IN (""" + ",".join("?" for _ in group) + ")",(sid,"pending-zero-"+kind,observed,*group))
+
+
+def protected_stock_rows(sid, wid, ids):
+    kind = "stock:"+str(wid)
+    known = get(sid,"known-"+kind,ids)
+    for cid,(amount,stamp) in get(sid,kind,ids).items():
+        if amount is not None and (cid not in known or stamp>=known[cid][1]):
+            known[cid] = amount,stamp
+    return ({cid for cid,(amount,_) in known.items() if amount is not None and amount>0}
+            | set(get(sid,"pending-zero-"+kind,ids)))
 
 
 def card_rows(sid, cards, trash, observed):

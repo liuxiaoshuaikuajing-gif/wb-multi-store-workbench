@@ -42,3 +42,21 @@ node_modules/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local exports, deployment patches and credentials
+outputs/
+.ruff_cache/
+*.xlsx
+*.xls
+*.xlsm
+*.csv
+*.pyz
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db-wal
+*.db-shm
+*.pem
+*.pfx
+*.key
+.ssh/

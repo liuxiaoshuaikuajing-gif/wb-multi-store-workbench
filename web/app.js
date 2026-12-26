@@ -61,6 +61,7 @@
     agents: [],
     sid: "",
     orderFilter: "",
+    bjDate,
   });
   ui.isAdmin = () => Boolean(ui.user && ui.user.role === "admin");
   ui.isOwner = () => Boolean(ui.user && (ui.user.role === "admin" || ui.user.role === "agent"));
@@ -299,6 +300,11 @@
             body: JSON.stringify({ store: ui.sid, ...body }),
           };
     const response = await fetch(url, options);
+    if (path === "orders/export" && response.ok) {
+      if (!response.headers.get("Content-Type")?.startsWith("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
+        throw Error("服务未返回 Excel 文件，请刷新订单页后重试。");
+      return response.blob();
+    }
     let data;
     try {
       data = await response.json();
@@ -332,30 +338,38 @@
     if (location.hash === "#" + id) ui.refresh();
     else location.hash = id;
   };
-  ui.watch = async (res) => {
+  ui.jobTone = (state) => ["完成", "已生效"].includes(state) ? "good" : ["失败", "中断"].includes(state) ? "bad" :
+    ["待核实", "待复核", "待同步", "未核实", "价格隔离", "部分完成", "历史未核实", "历史已提交"].includes(state) ? "warn" : "accent";
+  ui.watch = async (res, {store = ui.sid, page = location.hash.slice(1), refresh = true} = {}) => {
     const id = res && res.jobId;
     if (!id) return;
-    if (jobWatchers.has(id)) return jobWatchers.get(id);
-    ui.toast("任务已开始，可在操作日志查看进度。");
+    const user = ui.user?.id;
+    const key = JSON.stringify([user, store, id]);
+    if (jobWatchers.has(key)) return jobWatchers.get(key);
+    const visible = () => ui.user?.id === user && location.hash.slice(1) === page && ui.sid === store;
+    if (visible()) ui.toast(res.queued ? "已排队，本店前一操作结束后自动处理。" : "任务已提交，可在操作日志查看进度。");
     const done = (async () => {
       let wait = 1200;
       for (;;) {
         await new Promise((r) => setTimeout(r, wait));
-        const d = await ui.api("job?id=" + id);
+        if (ui.user?.id !== user) return;
+        const d = await ui.api("job?" + new URLSearchParams({id, store}));
         if (d.state !== "进行中") {
-          if (d.state === "完成") ui.toast(d.kind + "已完成");
-          else ui.toast(d.kind + "：" + d.detail, "error");
-          ui.refresh();
+          if (visible()) {
+            const tone = ui.jobTone(d.state);
+            ui.toast([d.kind, d.state, d.detail].filter(Boolean).join(" · "), tone === "bad" ? "error" : tone === "warn" ? "warn" : "");
+            if (refresh) await ui.refresh();
+          }
           return d;
         }
         wait = Math.min(wait + 600, 7000);
       }
     })();
-    jobWatchers.set(id, done);
+    jobWatchers.set(key, done);
     try {
       return await done;
     } finally {
-      jobWatchers.delete(id);
+      jobWatchers.delete(key);
     }
   };
   function money(v) {
@@ -763,6 +777,7 @@
         dateText() + "  ·  " + scopeText,
         ui.can("orders") ? ui.btn("刷新拉取 FBS", "home-sync", "refresh", "primary") : "",
       ) +
+      (ui.feishuAlerts?.(d.feishuAlerts) || "") +
       filterBar +
       `<div class="stats stats-5">${grid}</div>` +
       agentSummaryPanelHtml(agentRows, dr) +
@@ -1062,6 +1077,9 @@
           isAdm
             ? '<p class="notice">总账户默认拥有全部店铺与全部功能管理权限。</p>'
             : `<label>功能权限范围</label><div class="perm-grid">${featChecks}</div>
+               ${(data.features || []).some(([key]) => key === "purchase_pay")
+                 ? '<span class="help">授予 1688 付款权限的同事可使用所属主体的 1688 账号免密付款。请同时勾选「FBS 订单」，并核对下方店铺范围。</span>'
+                 : ""}
                <label>店铺分配范围<select name="storeScope" data-change="user-scope-toggle"><option value="selected" ${u.storeScope !== "all" ? "selected" : ""}>仅允许勾选的指定店铺</option><option value="all" ${u.storeScope === "all" ? "selected" : ""}>全部已接入店铺</option></select></label>
                <div id="userStorePick" ${u.storeScope === "all" ? "hidden" : ""}><div class="row-actions">${ui.btn("全选", "user-pick-stores", "", "compact", 'data-mode="all"')}${ui.btn("全不选", "user-pick-stores", "", "compact", 'data-mode="none"')}</div><div class="store-pick-box">${storeChecks || '<span class="meta">当前主体暂未接入店铺</span>'}</div></div>`
         }
@@ -1261,6 +1279,7 @@
   };
   ui.actions["agent-goto-logs"] = (el) => {
     ui.close();
+    logSection = "events";
     logAgentFilter = String(el.dataset.id || "");
     logActorFilter = "";
     ui.navigate("logs");
@@ -1370,20 +1389,47 @@
     const tone = x.actor_role === "staff" ? "accent" : x.actor_role === "agent" ? "good" : "";
     return `<span>${e(x.actor_name)}</span>${roleLabel ? " " + ui.badge(roleLabel, tone) : ""}`;
   }
+  function historicalCatalogNote(kind, detail) {
+    if (kind === "批量下架删除商品") {
+      const legacy = /^已将 ([1-9]\d*) 个商品移入回收站（已确认在回收站 (\d+) 个(?:；下架前已清零 \d+ 个商品的全仓库存)?）。$/.exec(detail);
+      if (legacy && Number(legacy[2]) < Number(legacy[1])) {
+        return {label: "历史未核实", note: "当时回读确认 " + legacy[2] + " 个，其余商品的最终状态需按 WB 记录核对。"};
+      }
+    } else if (["批量调价", "全店批量调价"].includes(kind) &&
+        /^已向「.{1,100}」提交 [1-9]\d* 个商品的(?:批量调价|全店批量调价)（跳过未变更 \d+ 个，任务号 [1-9]\d*(?:, [1-9]\d*)*）。$/.test(detail)) {
+      return {label: "历史已提交", note: "这条原始记录只记载提交时的任务号，价格可能已随后在 WB 生效。"};
+    }
+    return null;
+  }
+  function jobLogRow(x) {
+    const detail = x.detail || "";
+    const historical = x.state === "完成" ? historicalCatalogNote(x.kind, detail) : null;
+    const label = historical?.label || x.state;
+    const note = historical?.note;
+    const review = x.state === "价格隔离" || (["批量调价", "全店批量调价"].includes(x.kind) &&
+      /quarantine|карантин/i.test(detail));
+    const guide = review ? '<div>请在对应店铺的「价格与折扣 → 价格隔离」核对该商品的审核结果。' +
+      '<a href="https://seller.wildberries.cn/discount-and-prices/quarantine" target="_blank" rel="noopener noreferrer">查看价格隔离</a></div>' : "";
+    return `<td>${e(x.kind)}</td><td>${x.actor_name ? e(x.actor_name) : '<span class="meta">系统</span>'}</td><td>${ui.badge(label, ui.jobTone(label))}</td><td>${e(at(x.created))}</td><td class="log-detail">${e(detail || (x.state === "进行中" ? "正在运行" : "—"))}${note ? '<div class="meta">' + e(note) + '</div>' : ''}${guide}</td>`;
+  }
+  function eventLogRow(x) {
+    const historical = x.level === "info" ? historicalCatalogNote(x.action, x.detail || "") : null;
+    return `<td>${e(at(x.at))}</td><td>${actorCell(x)}</td><td>${e(x.store_name || x.store_id || "工作台")}</td><td>${e(x.action)}</td><td class="log-detail ${x.level === "error" ? "error-detail" : ""}">${historical ? ui.badge(historical.label, "warn") + " " : ""}${e(x.detail || "已完成")}${historical ? '<div class="meta">' + e(historical.note) + '</div>' : ""}</td>`;
+  }
   const logSections = {
     events: {
       label: "操作记录",
       title: "操作记录（含子账户与代理操作）",
       placeholder: "搜索操作人、动作、结果、店铺或日期",
       headers: ["时间", "操作人员", "店铺", "操作", "结果明细"],
-      row: (x) => `<td>${e(at(x.at))}</td><td>${actorCell(x)}</td><td>${e(x.store_name || x.store_id || "工作台")}</td><td>${e(x.action)}</td><td class="log-detail ${x.level === "error" ? "error-detail" : ""}">${e(x.detail || "已完成")}</td>`,
+      row: eventLogRow,
     },
     jobs: {
       label: "后台任务",
       title: "后台任务（全部店铺）",
       placeholder: "搜索发起人、任务、状态、结果或日期",
       headers: ["任务", "发起人", "状态", "开始时间", "结果"],
-      row: (x) => `<td>${e(x.kind)}</td><td>${x.actor_name ? e(x.actor_name) : '<span class="meta">系统</span>'}</td><td>${ui.badge(x.state, x.state === "完成" ? "good" : x.state === "失败" ? "bad" : "accent")}</td><td>${e(at(x.created))}</td><td class="log-detail">${e(x.detail || (x.state === "进行中" ? "正在运行" : "—"))}</td>`,
+      row: jobLogRow,
     },
     issues: {
       label: "同步异常",
@@ -1393,7 +1439,178 @@
       row: (x) => `<td>${e(x.store_name || x.store_id || "工作台")}</td><td>${e(x.stage)}</td><td>${e(x.item)}</td><td class="log-detail">${e(x.message)}</td>`,
     },
   };
-  let logSection = "events";
+  let logSection = "workload", workloadAccount = "", workload;
+  const expandedWorkdays = new Set();
+  const workloadTypes = { stock: "修改库存", price: "商品调价", trash: "商品下架" };
+  function resetWorkload() {
+    workload = { startDate: "", endDate: "", agentId: "", userId: "", store: ui.sid, globalStore: ui.sid,
+      agentName: "", userName: "", storeName: "", page: 1 };
+    expandedWorkdays.clear();
+  }
+  function workloadStore(id) {
+    workload.store = id;
+    const sharedStore = ui.stores.some(s => String(s.id) === id) ? id : "";
+    if (ui.sid !== sharedStore) setShop(sharedStore);
+    workload.globalStore = ui.sid;
+  }
+  function readWorkDates(form) {
+    const start = form.elements.startDate.value, end = form.elements.endDate.value;
+    if (!start || !end || start > end) throw Error("请选择完整的日期范围，开始日期须早于或等于结束日期。");
+    workload.startDate = start;
+    workload.endDate = end;
+  }
+  ui.actions["workload-apply"] = (form) => {
+    readWorkDates(form);
+    workload.userId = form.elements.userId.value;
+    workload.userName = form.elements.userId.selectedOptions[0].text;
+    workload.storeName = form.elements.store.selectedOptions[0].text;
+    workloadStore(form.elements.store.value);
+    workload.page = 1;
+    return ui.refresh();
+  };
+  ui.actions["workload-scope"] = (el) => {
+    readWorkDates(el.form);
+    workload.agentId = el.value;
+    workload.agentName = el.selectedOptions[0].text;
+    workload.userId = "";
+    workloadStore("");
+    workload.page = 1;
+    return ui.refresh();
+  };
+  ui.actions["workload-reset"] = () => {
+    workloadStore("");
+    resetWorkload();
+    return ui.refresh();
+  };
+  ui.actions["workload-page"] = (el) => {
+    workload.page = Number(el.dataset.page);
+    return ui.refresh();
+  };
+  ui.actions["workload-day"] = (el) => {
+    const day = el.dataset.day;
+    const open = el.getAttribute("aria-expanded") === "false";
+    if (open) expandedWorkdays.add(day);
+    else expandedWorkdays.delete(day);
+    el.setAttribute("aria-expanded", String(open));
+    for (const row of el.closest("tbody").querySelectorAll("tr[data-workday]")) {
+      if (row.dataset.workday === day) row.hidden = !open;
+    }
+  };
+  const workCount = (n) => Number(n || 0).toLocaleString("zh-CN");
+  const workCells = (r) => Object.keys(workloadTypes).map(k => '<td class="num">' + e(workCount(r[k])) + '</td>').join("");
+  function workTable(headers, body, empty) {
+    if (!body) return ui.empty(empty);
+    const head = headers.map(h => '<th scope="col">' + e(h) + '</th>').join("");
+    return '<div class="table-scroll"><table class="workload-table"><thead><tr>' + head + '</tr></thead><tbody>' + body + '</tbody></table></div>';
+  }
+  function workloadPanels(data) {
+    const d = data.summary;
+    const cards = '<div class="stats workload-stats">' +
+      stat(workloadTypes.stock, workCount(d.stock), data.pendingStock ? workCount(data.pendingStock) + " 条规格待同步或核实" : "条仓库规格", "box", "violet") +
+      stat(workloadTypes.price, workCount(d.price), data.pendingPriceItems ? workCount(data.pendingPriceItems) + " 件待同步或核实" : data.pendingPrices ? workCount(data.pendingPrices) + " 个调价任务待 WB 回执" : "件商品", "tag", "blue") +
+      stat(workloadTypes.trash, workCount(d.trash), data.pendingTrash ? workCount(data.pendingTrash) + " 件待核实进入回收站" : "件商品", "inbox", "amber") + '</div>';
+    const breakdown = new Map();
+    for (const user of data.dailyUsers) {
+      if (!breakdown.has(user.day)) breakdown.set(user.day, []);
+      breakdown.get(user.day).push(user);
+    }
+    const who = (r) => e(r.actorName || "子账户 #" + r.userId) + (ui.isAdmin() ? '<span class="tiny">' + e(r.agentName) + '</span>' : '');
+    const days = data.byDay.map(r => {
+      const users = breakdown.get(r.day) || [];
+      const open = expandedWorkdays.has(r.day);
+      const day = users.length ? '<button type="button" class="text-btn workday-toggle" data-act="workload-day" data-day="' +
+        e(r.day) + '" aria-label="查看 ' + e(r.day) + ' 的子账户明细" aria-expanded="' + open + '">' + e(r.day) + '</button>' : e(r.day);
+      return '<tr><th scope="row">' + day + '</th>' + workCells(r) + '</tr>' +
+        users.map(u => '<tr class="workday-user" data-workday="' + e(r.day) + '"' + (open ? '' : ' hidden') +
+          '><td>' + who(u) + '</td>' + workCells(u) + '</tr>').join("");
+    }).join("");
+    const users = data.byUser.map(r => '<tr><td>' + who(r) + '</td>' + workCells(r) + '</tr>').join("");
+    const types = Object.values(workloadTypes);
+    const tables = '<div class="workload-breakdowns">' +
+      ui.panel("每日统计", workTable(["日期（北京）", ...types], days, "所选时段暂无已确认的工作量")) +
+      ui.panel("子账户统计", workTable(["子账户", ...types], users, "当前范围暂无子账户工作量")) + '</div>';
+    const records = data.items.map(r => '<tr><td class="work-time">' + e(at(r.at)) + '</td><td>' + who(r) +
+      '</td><td>' + e(r.storeName || r.storeId) + '</td><td>' + e(workloadTypes[r.kind] || r.kind) +
+      '</td><td class="num">' + e(workCount(r.qty)) + '</td></tr>').join("");
+    const pages = Math.ceil(data.total / data.pageSize);
+    const link = (label, page) => ui.btn(label, "workload-page", "", "compact", 'data-page="' + page + '"' +
+      (page < 1 || page > pages ? " disabled" : ""));
+    const pager = pages > 1 ? '<nav class="pager" aria-label="工作量明细翻页">' + link("上一页", data.page - 1) +
+      '<span>第 ' + e(data.page) + ' / ' + e(pages) + ' 页</span>' + link("下一页", data.page + 1) + '</nav>' : '';
+    const outstanding = (data.unresolved || []).map(r=>'<tr><td>' + who(r) + '</td><td>' +
+      e(workloadTypes[r.kind]) + '</td><td>' + e(({waiting:"待同步",dispatch:"提交中",checking:"待核实",review:"待复核"})[r.state]) +
+      '</td><td class="num">' + e(workCount(r.qty)) + '</td></tr>').join("");
+    return '<div class="tiny">最近刷新 ' + e(new Date().toLocaleTimeString("zh-CN",{timeZone:"Asia/Shanghai"})) +
+      '（北京），每 15 秒自动刷新</div>' + cards + tables +
+      (outstanding ? ui.panel("尚未计入的批量修改",workTable(["子账户","操作","状态","数量"],outstanding)) : "") +
+      ui.panel("工作量明细", workTable(["操作时间（北京）", "子账户", "店铺", "操作", "数量"], records,
+      "没有匹配的工作量记录") + pager, '<span class="meta">共 ' + e(workCount(data.total)) + ' 条记录</span>');
+  }
+  async function workloadView() {
+    const account = ui.user.role + "/" + ui.user.id;
+    if (workloadAccount !== account) {
+      workloadAccount = account;
+      resetWorkload();
+    }
+    if (workload.globalStore !== ui.sid) {
+      workload.store = workload.globalStore = ui.sid;
+      workload.userId = "";
+      workload.page = 1;
+      if (ui.sid) {
+        const shop = ui.store();
+        workload.storeName = shop?.name || ui.sid;
+        if (workload.agentId && String(shop?.owner_agent_id ?? "main") !== workload.agentId) workload.agentId = "";
+      }
+    }
+    if (ui.sid && ui.store()?.sandbox) {
+      return ui.empty("沙盒店铺不计入子账户工作量") + ui.btn("查看全部正式店铺", "workload-reset");
+    }
+    const params = new URLSearchParams({page: workload.page, pageSize: 10});
+    for (const key of ["startDate", "endDate", "agentId", "userId", "store"]) {
+      if (workload[key]) params.set(key, workload[key]);
+    }
+    let data;
+    try {
+      data = await ui.api("logs/workload?" + params);
+    } catch (ex) {
+      return '<div class="notice error" role="alert">工作量读取失败：' + e(ex.message) +
+        '</div><div class="row-actions">' + ui.btn("重试", "refresh", "refresh") + ui.btn("重置筛选", "workload-reset") + '</div>';
+    }
+    function options(rows, selected, fallbackName) {
+      const choices = selected && !rows.some(r => String(r.id) === selected)
+        ? [...rows, {id: selected, name: fallbackName || selected}] : rows;
+      return choices.map(r => '<option value="' + e(r.id) + '"' + (String(r.id) === selected ? ' selected' : '') +
+        '>' + e(r.name) + '</option>').join("");
+    }
+    const agents = ui.isAdmin() ? '<label>所属主体<select name="agentId" data-change="workload-scope"><option value="">全部主体</option>' +
+      options([{id: "main", name: "主工作台"}, ...data.options.agents], workload.agentId, workload.agentName) + '</select></label>' : '';
+    const filters = '<form class="toolbar workload-filters" data-submit="workload-apply">' +
+      '<label>开始日期（北京）<input type="date" name="startDate" required value="' + e(data.startDate) + '"></label>' +
+      '<label>结束日期（北京）<input type="date" name="endDate" required value="' + e(data.endDate) + '"></label>' + agents +
+      '<label>子账户<select name="userId"><option value="">全部子账户</option>' + options(data.options.users, workload.userId, workload.userName) + '</select></label>' +
+      '<label>店铺<select name="store"><option value="">全部店铺</option>' + options(data.options.stores, workload.store, workload.storeName) + '</select></label>' +
+      '<div class="row-actions"><button type="submit" class="btn primary">查询</button>' + ui.btn("重置", "workload-reset") + '</div></form>';
+    return filters + '<p class="help workload-note">按北京时间归入子账户操作当天。库存按已核实的仓库规格计，调价按商品计，下架按已核实移入回收站的商品计。自动任务、撤销、重复或没有变化的操作不计入。待核实项确认后自动补记。</p>' +
+      '<div id="workloadResults" data-query="' + e(String(params)) + '">' + workloadPanels(data) + '</div>';
+  }
+  let workloadReading = false;
+  setInterval(async () => {
+    const root = document.getElementById("workloadResults");
+    if (!root || workloadReading || document.hidden || !ui.isOwner() || logSection !== "workload" ||
+        document.querySelector("dialog[open]")) return;
+    workloadReading = true;
+    try {
+      const data = await ui.api("logs/workload?" + root.dataset.query);
+      if (root.isConnected) {
+        const day = root.contains(document.activeElement) && document.activeElement?.dataset?.day;
+        root.innerHTML = workloadPanels(data);
+        if (day) root.querySelector('[data-day="' + day + '"]')?.focus({preventScroll:true});
+      }
+    } catch {
+      if (root.isConnected && !root.querySelector(".notice"))
+        root.insertAdjacentHTML("afterbegin",'<div class="notice warn">刷新失败，正在显示上次统计，将自动重试。</div>');
+    } finally { workloadReading = false; }
+  },15000);
   for (const [section, config] of Object.entries(logSections)) {
     config.list = ui.historyList({
       id: "log-" + section,
@@ -1402,8 +1619,8 @@
       endpoint: "logs?section=" + section,
       getParams() {
         const out = {};
-        if (logActorFilter) out.actor = logActorFilter;
-        if (logAgentFilter) out.agentId = logAgentFilter;
+        if (ui.isOwner() && logActorFilter) out.actor = logActorFilter;
+        if (ui.isAdmin() && logAgentFilter) out.agentId = logAgentFilter;
         return out;
       },
       renderItems(rows, query) {
@@ -1414,7 +1631,8 @@
     });
   }
   ui.actions["log-section"] = (el) => {
-    if (!Object.hasOwn(logSections, el.dataset.section) || logSection === el.dataset.section) return;
+    const target = el.dataset.section;
+    if (!(Object.hasOwn(logSections, target) || (target === "workload" && ui.isOwner())) || logSection === target) return;
     logSection = el.dataset.section;
     return ui.refresh();
   };
@@ -1427,12 +1645,13 @@
     return ui.refresh();
   };
   ui.pages.logs = async () => {
-    const section = logSection;
-    const tabs = Object.entries(logSections).map(([key, config]) =>
+    const section = logSection === "workload" && !ui.isOwner() ? "events" : logSection;
+    const sections = ui.isOwner() ? { workload: {label: "子账户工作量"}, ...logSections } : logSections;
+    const tabs = Object.entries(sections).map(([key, config]) =>
       `<button type="button" class="${key === section ? "on" : ""}" data-act="log-section" data-section="${key}" aria-pressed="${key === section}">${e(config.label)}</button>`,
     ).join("");
     let filterBar = "";
-    if (ui.isOwner() && section !== "issues") {
+    if (ui.isOwner() && section !== "issues" && section !== "workload") {
       const actorOpts = [
         `<option value="" ${!logActorFilter ? "selected" : ""}>全部操作账号</option>`,
         `<option value="staff" ${logActorFilter === "staff" ? "selected" : ""}>仅看子账户工作日志</option>`,
@@ -1449,9 +1668,9 @@
       filterBar = `<div class="toolbar"><label class="field-inline"><span>操作人筛选</span><select data-change="log-filter-actor">${actorOpts}</select></label>${agentOpts}</div>`;
     }
     return ui.heading("操作日志", "", ui.btn("刷新", "refresh", "refresh")) +
-      `<div class="tabs" role="group" aria-label="日志类型">${tabs}</div>` +
+      `<div class="tabs log-tabs" role="group" aria-label="日志类型">${tabs}</div>` +
       filterBar +
-      await logSections[section].list.load();
+      await (section === "workload" ? workloadView() : logSections[section].list.load());
   };
   ui.actions.goto = (el) => {
     if ("filter" in el.dataset || el.dataset.page === "orders") ui.orderFilter = el.dataset.filter || "";
@@ -1695,6 +1914,9 @@
     document.body.classList.remove("nav-open");
     const main = $("#main");
     main.setAttribute("aria-busy", "true");
+    // Keep the previous rows visible during navigation, but never let them act on the new scope.
+    const oldCatalog = document.getElementById("catContent");
+    if (oldCatalog) oldCatalog.inert = true;
     try {
       const bSlug = brandSlugParam();
       let initial;
@@ -1721,6 +1943,10 @@
       applyBranding(initial.branding);
       renderUserChip();
       const key = pageAllowed(requested) ? requested : firstAllowedPage();
+      // A restricted account can land straight in its only page. Keep the
+      // location in sync with that page's editor and polling guards.
+      if (key !== requested && (location.hash.slice(1) || "overview") === requested)
+        history.replaceState(history.state, "", "#" + key);
       current = key;
       $("#crumb").textContent = labels[key];
       document.title = labels[key] + " · " + brandTitle();
@@ -1780,7 +2006,13 @@
     try {
       await fn(el, ev);
     } catch (ex) {
-      if ($("#modal").open && $("#modal .dialog-error")) $("#modal .dialog-error").textContent = ex.message;
+      if ($("#modal").open && $("#modal .dialog-error")) {
+        $("#modal .dialog-error").textContent = ex.message;
+        if ($("#modal .buy-form")) {
+          $("#modal .dialog-error").scrollIntoView({block: "nearest"});
+          return;
+        }
+      }
       ui.toast(ex.message || "操作失败", "error");
     } finally {
       if (control && control.tagName === "BUTTON") control.disabled = false;

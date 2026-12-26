@@ -1,9 +1,12 @@
 """WB listing, communication and rights-holder case operations."""
 
 from concurrent.futures import ThreadPoolExecutor
+from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
+from math import ceil
+from functools import wraps
 import os
 from sqlite3 import IntegrityError
 from threading import Lock, RLock
@@ -16,8 +19,20 @@ from shared import WBError, db, short_error, wb as _call_wb
 
 
 _action_lock = RLock()
+_inventory_locks = defaultdict(RLock)
+
+
+def inventory_operation(fn):
+    @wraps(fn)
+    def serialized(store, *args, **kwargs):
+        with _inventory_locks[store["id"]]:
+            return fn(store, *args, **kwargs)
+    return serialized
+
+
 _rate_lock = Lock()
 _next_request = {}
+_limited_until = {}
 _msg_cache_lock = Lock()
 _msg_cache = {}
 _MSG_CACHE_TTL = 45
@@ -27,6 +42,12 @@ _IMAGE_MISS_TTL = 3600
 
 def wb(store, area, path, method="GET", body=None, *, retry_rate=True):
     key = (store["id"], area)
+    # The same store's listing, sync, discount and interactive traffic must observe
+    # a shared retry deadline. A media cap must not freeze reads of product cards.
+    bucket = ("prices" if area == "prices" else
+              "stocks" if area == "marketplace" and path.startswith("/api/v3/stocks/") else
+              "media" if area == "content" and path == "/content/v3/media/save" else None)
+    gate = (store["id"], store.get("connection_version"), bucket)
     interval = (
         1.1
         if store["sandbox"]
@@ -35,14 +56,27 @@ def wb(store, area, path, method="GET", body=None, *, retry_rate=True):
     for attempt in range(2):
         with _rate_lock:
             now = monotonic()
+            wait = ceil(_limited_until.get(gate, 0) - now)
+            if wait > 0:
+                raise WBError("WB 接口限流，预计 {} 秒后可重试。".format(wait), 429, wait)
             start = max(now, _next_request.get(key, 0))
             _next_request[key] = start + interval
         if start > now:
             sleep(start - now)
+            with _rate_lock:
+                wait = ceil(_limited_until.get(gate, 0) - monotonic())
+                if wait > 0:
+                    raise WBError("WB 接口限流，预计 {} 秒后可重试。".format(wait), 429, wait)
         try:
             return _call_wb(store, area, path, method=method, body=body)
         except WBError as exc:
-            if exc.status != 429 or not retry_rate or attempt or exc.retry_after > 8:
+            if bucket and exc.status == 429 and exc.retry_after > 0:
+                with _rate_lock:
+                    _limited_until[gate] = max(_limited_until.get(gate, 0), monotonic() + exc.retry_after)
+            # Retry only an explicit throttle. Never replay an ambiguous upload,
+            # or keep a user's confirmed price waiting across a long cooldown.
+            maximum = 3 if path == "/api/v2/upload/task" else 8
+            if exc.status != 429 or not retry_rate or attempt or exc.retry_after > maximum:
                 raise
             sleep(max(interval, exc.retry_after))
 
@@ -828,12 +862,15 @@ def set_case_submitted(store, case_id, submitted=True):
     return _get_case(store, case_id)
 
 
-def _case_status(store, case_id, status, detail):
+def _case_status(store, case_id, status, detail, trash_work=None):
     with _connection() as conn:
         conn.execute(
             "UPDATE rights_cases SET status=?,detail=?,updated_at=? WHERE id=? AND store_id=?",
             (status, detail[:1200], _now(), case_id, store["id"]),
         )
+        if trash_work:
+            actor,card = trash_work
+            shared.record_trash_work(conn,actor,card["nmID"],card)
     return _get_case(store, case_id)
 
 
@@ -854,14 +891,18 @@ def _warehouses(store):
     return sorted(ids)
 
 
-def _stock(store, warehouse, sizes):
+def _stock(store, warehouse, sizes, *, retry_rate=True):
     url = "/api/v3/stocks/{}".format(warehouse)
-    result = _ok(wb(store, "marketplace", url, method="POST", body={"chrtIds": sizes}))
+    options = {} if retry_rate else {"retry_rate":False}
+    result = _ok(wb(store, "marketplace", url, method="POST", body={"chrtIds": sizes}, **options))
     rows = _rows(result, "stocks")
     quantities = {}
+    requested = set(sizes)
     for row in rows:
+        if not isinstance(row,dict) or type(row.get("chrtId")) is not int:
+            raise ValueError("仓 {} 返回的库存规格编号无效".format(warehouse))
         size = row.get("chrtId")
-        if size in sizes:
+        if size in requested:
             amount = row.get("amount")
             if type(amount) is not int or amount < 0 or size in quantities:
                 raise ValueError("仓 {} 返回无效库存数量或重复规格".format(warehouse))
@@ -869,17 +910,101 @@ def _stock(store, warehouse, sizes):
     return quantities
 
 
-def _clear_warehouse(store, warehouse, sizes):
+class StockUnverified(ValueError):
+    jobState = "待复核"
+
+
+def _read_stock_targets(store, warehouse, targets, attempts=3):
+    """Read unresolved SKUs only. None is an omitted reading, never a numeric zero."""
+    remaining = set(targets)
+    observed = {}
+    error = None
+    for attempt in range(attempts):
+        if not remaining:
+            break
+        if attempt:
+            sleep((1.0, 2.0)[min(attempt-1,1)])
+        try:
+            readings = _stock(store,warehouse,sorted(remaining),retry_rate=False)
+        except (ValueError,OSError) as exc:
+            error = exc
+            if getattr(exc,"status",0) in (400,401,403,404,409,429) or getattr(exc,"business",False):
+                break
+            continue
+        error = None
+        for cid in list(remaining):
+            observed[cid] = readings.get(cid)
+            if observed[cid] == targets[cid]:
+                remaining.remove(cid)
+        if not remaining:
+            break
+    return observed,error
+
+
+def _stock_difference(targets, observed):
+    samples = []
+    for cid, amount in targets.items():
+        if observed.get(cid) != amount:
+            value = "WB 未返回读数" if observed.get(cid) is None else "WB 返回 {}".format(observed[cid])
+            samples.append("规格 {} 目标 {}，{}".format(cid,amount,value))
+            if len(samples)==3:
+                break
+    return "；".join(samples)
+
+
+def _clear_warehouse(store, warehouse, sizes, *, allow_unlisted=False):
+    import catalog_cache as cache
+    import catalog_queue
+    catalog_queue.stop_pending(store,sizes=sizes)
+
     url = "/api/v3/stocks/{}".format(warehouse)
+    with _connection() as db:
+        can_cache = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='catalog_readings'").fetchone())
+    allow_unlisted = allow_unlisted is True and can_cache
+    kind = "stock:"+str(warehouse)
+    skipped = 0
     for offset in range(0, len(sizes), 1000):
         group = sizes[offset : offset + 1000]
+        protected = cache.protected_stock_rows(store["id"],warehouse,group) if allow_unlisted else set()
         current = _stock(store, warehouse, group)
-        update = [{"chrtId": size, "amount": 0} for size in group if current.get(size) != 0]
+        missing = set(group)-current.keys()
+        ignored = set()
+        if missing:
+            sleep(1.0)
+            try:
+                reread = _stock(store,warehouse,sorted(missing),retry_rate=False)
+            except (ValueError,OSError) as exc:
+                raise StockUnverified("仓 {} 库存读取未完成，未提交下架。{}".format(warehouse,short_error(exc))) from None
+            current.update(reread)
+            if allow_unlisted:
+                ignored = missing-reread.keys()-protected
+        if can_cache:
+            cache.put(store["id"],kind,{cid:current.get(cid) for cid in group},int(time.time()))
+        update = [{"chrtId": size, "amount": 0} for size in group if current.get(size,0)>0]
         if update:
-            _ok(wb(store, "marketplace", url, method="PUT", body={"stocks": update}))
-            current = _stock(store, warehouse, group)
-        if any(current.get(size) != 0 for size in group):
-            raise ValueError("仓 {} 尚未逐规格读回零库存".format(warehouse))
+            if can_cache:
+                cache.put(store["id"],"pending-zero-"+kind,{r["chrtId"]:True for r in update},int(time.time()))
+            try:
+                _ok(wb(store, "marketplace", url, method="PUT", body={"stocks": update}, retry_rate=False))
+            except WBError as exc:
+                if exc.business or (exc.status and exc.status<500 and exc.status!=408):
+                    raise
+                raise StockUnverified("仓 {} 清零请求回执不明，尚未提交下架。{}".format(warehouse,short_error(exc))) from None
+            targets = {cid:0 for cid in group if cid not in ignored}
+            current,error = _read_stock_targets(store,warehouse,targets)
+            if can_cache:
+                cache.put(store["id"],kind,current,int(time.time()))
+            if error or any(current.get(size)!=0 for size in targets):
+                detail = _stock_difference(targets,current)
+                if error:
+                    detail += "；"+short_error(error)
+                raise StockUnverified("仓 {} 已提交清零，尚未核实零库存，未提交下架。{}".format(warehouse,detail))
+        required = {cid:0 for cid in group if cid not in ignored}
+        if any(current.get(size) != 0 for size in required):
+            raise StockUnverified("仓 {} 尚未逐规格读回零库存，未提交下架。{}".format(
+                warehouse,_stock_difference(required,current)))
+        skipped += len(ignored)
+    return skipped
 
 
 def _sizes(card):
@@ -903,7 +1028,7 @@ def _verify_all_zero(store, warehouses, sizes, card):
             observed = _stock(store, warehouse, group)
             if any(observed.get(size) != 0 for size in group):
                 raise ValueError(
-                    "仓 {} 最新库存非零或缺少读数。请核查是否有外部库存同步补货".format(warehouse)
+                    "仓 {} 最新库存非零或缺少读数。{}".format(warehouse,_stock_difference(dict.fromkeys(group,0),observed))
                 )
 
 
@@ -930,8 +1055,9 @@ def _withdraw_lock(store_id, nm_id):
                 fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise ValueError("同店铺的这件商品已有处置任务，请等待完成后核对") from None
-        # Closing the handle releases the byte-range lock or flock.
-        yield
+        # The store lock also covers multi-product FBS updates that share these warehouses.
+        with _inventory_locks[store_id]:
+            yield
 
 
 def withdraw_case(store, case_id, nm_id):
@@ -940,6 +1066,9 @@ def withdraw_case(store, case_id, nm_id):
     if case["nm_id"] != nm_id:
         raise ValueError("确认的商品与该店铺案件关联商品不符")
     with _withdraw_lock(store["id"], nm_id):
+        import catalog_queue
+        catalog_queue.stop_pending(store,[nm_id])
+        actor = shared.catalog_staff(store)
         card = _by_id(store, nm_id)
         trash = False
         if not card:
@@ -981,6 +1110,7 @@ def withdraw_case(store, case_id, nm_id):
                 "商品已进入回收站，移入后已复核 {} 个 FBS 仓、{} 个规格为零库存".format(
                     len(warehouses), len(sizes)
                 ),
+                trash_work=(actor,trashed_card) if actor and not trash else None,
             )
         except Exception as exc:
             _case_status(store, case_id, phase, short_error(exc))

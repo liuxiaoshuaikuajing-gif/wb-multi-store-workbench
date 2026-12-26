@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS wb_orders (
   order_amount TEXT, currency TEXT NOT NULL DEFAULT '', seller_price TEXT, price_source TEXT NOT NULL DEFAULT '',
   image_url TEXT NOT NULL DEFAULT '', cost TEXT, cost_invalid INTEGER NOT NULL DEFAULT 0,
   sheet_managed INTEGER NOT NULL DEFAULT 0, sheet_warned INTEGER NOT NULL DEFAULT 0,
+  sheet_purchase_number TEXT NOT NULL DEFAULT '',
   supplier_status TEXT NOT NULL DEFAULT '', wb_status TEXT NOT NULL DEFAULT '',
   is_canceled INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (store_id,order_id)
@@ -53,6 +54,16 @@ CREATE TABLE IF NOT EXISTS purchase_links(
   source TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL,
   PRIMARY KEY(store_id,article)
 );
+CREATE TABLE IF NOT EXISTS procurement_sheet_receipts(
+  owner INTEGER NOT NULL, doc TEXT NOT NULL, tab TEXT NOT NULL,
+  store_id TEXT NOT NULL, order_id TEXT NOT NULL, receipt TEXT NOT NULL,
+  PRIMARY KEY(owner,doc,tab,store_id,order_id)
+);
+CREATE TABLE IF NOT EXISTS procurement_sheet_reviews(
+  owner INTEGER NOT NULL, store_id TEXT NOT NULL, order_id TEXT NOT NULL,
+  signature TEXT NOT NULL, summary TEXT NOT NULL,
+  PRIMARY KEY(owner,store_id,order_id)
+);
 """
 
 
@@ -64,11 +75,15 @@ def database():
 
 
 def init_db():
+    import order_profit
     with database() as conn:
         conn.executescript(SCHEMA)
+        conn.executescript(order_profit.SCHEMA)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(wb_orders)")}
         if "sheet_warned" not in cols:
             conn.execute("ALTER TABLE wb_orders ADD COLUMN sheet_warned INTEGER NOT NULL DEFAULT 0")
+        if "sheet_purchase_number" not in cols:
+            conn.execute("ALTER TABLE wb_orders ADD COLUMN sheet_purchase_number TEXT NOT NULL DEFAULT ''")
         if "supplier_status" not in cols:
             conn.execute("ALTER TABLE wb_orders ADD COLUMN supplier_status TEXT NOT NULL DEFAULT ''")
         if "wb_status" not in cols:
@@ -78,6 +93,8 @@ def init_db():
         st_cols = {r[1] for r in conn.execute("PRAGMA table_info(order_sync_state)")}
         if "history_start" not in st_cols:
             conn.execute("ALTER TABLE order_sync_state ADD COLUMN history_start INTEGER")
+    import procurement
+    procurement.init_db()
 
 
 def decimal_value(value):
@@ -158,7 +175,10 @@ def classify_order_lifecycle(supplier_status, wb_status, is_canceled=0):
     return "in_transit", LIFECYCLE_LABELS["in_transit"], sub
 
 
-def is_canceled_status(supplier_status, wb_status):
+def is_canceled_status(supplier_status, wb_status, is_canceled=0):
+    # A cancellation may have come from a price receipt or a WB status read.
+    if is_canceled:
+        return 1
     sup = str(supplier_status or "").strip().lower()
     wb_st = str(wb_status or "").strip().lower()
     return 1 if (sup in CANCELED_SUPPLIER_STATUSES or wb_st in CANCELED_WB_STATUSES) else 0
@@ -166,19 +186,25 @@ def is_canceled_status(supplier_status, wb_status):
 
 def decorated(row, threshold):
     result = dict(row)
+    result["is_canceled"] = is_canceled_status(
+        result.get("supplier_status"), result.get("wb_status"), result.get("is_canceled")
+    )
     lc, lc_label, _ = classify_order_lifecycle(
         result.get("supplier_status"), result.get("wb_status"), result.get("is_canceled")
     )
     result["lifecycleStatus"] = lc
     result["lifecycleLabel"] = lc_label
+    # Use a snapshot only for FBS estimates. The original cost is still checked by payment and accounting.
+    result["using_catalog_cost"] = (
+        result.get("catalog_cost") not in (None,"") and result.get("cost") in (None,"")
+        and not result.get("cost_invalid") and not result["is_canceled"]
+        and lc not in ("returned","rejected","canceled")
+    )
     if result.get("is_canceled"):
         result.update({"ratio": None, "warning": "已取消"})
         return result
-    result.update(
-        cost_state(
-            "无效" if result.get("cost_invalid") else result["cost"], result["seller_price"], threshold
-        )
-    )
+    amount = result["catalog_cost"] if result["using_catalog_cost"] else result["cost"]
+    result.update(cost_state("无效" if result.get("cost_invalid") else amount, result["seller_price"], threshold))
     return result
 
 
@@ -211,6 +237,10 @@ def set_cost(store_id, order_id, cost):
     if cost not in (None, "") and (number is None or number < 0):
         raise ValueError("采购成本须为非负的人民币金额")
     with SYNC_LOCK, database() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("""SELECT 1 FROM procurement_orders WHERE store_id=? AND order_id=?
+                            AND status<>'draft'""", (str(store_id), str(order_id))).fetchone():
+            raise ValueError("已发起 1688 采购，成本由付款结果自动记录，含国内运费。")
         item = conn.execute(
             "SELECT sheet_managed FROM wb_orders WHERE store_id=? AND order_id=?",
             (str(store_id), str(order_id)),
@@ -325,7 +355,9 @@ def _wb(store, area, path, method="GET", body=None):
 
 
 def _intake_page(store, orders, result):
+    import procurement
     sid = str(store["id"])
+    new_ids = []
     with database() as conn:
         for item in orders:
             oid = _number_order(item.get("id"))
@@ -366,6 +398,9 @@ def _intake_page(store, orders, result):
                 ),
             )
             result["updated" if found else "inserted"] += 1
+            if not found:
+                new_ids.append(oid)
+        procurement.seed_catalog_drafts(conn,store,new_ids)
         result["fetched"] += len(orders)
 
 
@@ -904,13 +939,19 @@ def import_purchase_links_xlsx(path, overwrite=False):
 
 def _photos(store, result, limit=-1):
     sid = str(store["id"])
+    # A bounded background pass prioritizes new orders. Hundreds of confirmed
+    # empty or deleted cards must not block the next export on repeated lookups.
+    cutoff = (datetime.now(BJ)-timedelta(hours=6)).isoformat(timespec="seconds")
     with database() as conn:
         missing = [
             r[0]
             for r in conn.execute(
-                """SELECT nm_id FROM wb_orders WHERE store_id=?
-                AND image_url='' AND nm_id!='' GROUP BY nm_id ORDER BY MAX(created_at) DESC,nm_id LIMIT ?""",
-                (sid, limit),
+                """SELECT nm_id FROM wb_orders o WHERE store_id=?
+                AND image_url='' AND nm_id!='' AND (?<0 OR NOT EXISTS (
+                    SELECT 1 FROM order_sync_issues i WHERE i.store_id=o.store_id AND i.item=o.nm_id
+                    AND i.stage='商品主图' AND i.message='在售和回收站商品卡暂无主图' AND i.created_at>=?))
+                GROUP BY nm_id ORDER BY MAX(created_at) DESC,nm_id LIMIT ?""",
+                (sid,limit,cutoff,limit),
             )
         ]
     no_image = 0
@@ -1039,6 +1080,14 @@ def business_sheet_url(group="new", month=None, agent_id=None):
     return resolve_url(group=group, month=month, agent_id=agent_id)
 
 
+def _sheet_result(result):
+    """Keep the direct API's error signal without letting reviews mask transport failures."""
+    if result.get("review_count"):
+        result["sync_errors"] = list(result["errors"])
+        result["errors"].append("1688采购回填：{} 笔与飞书原值不同，已保留，待核对。".format(result["review_count"]))
+    return result
+
+
 def sync_feishu(store_id=None, store_ids=None, since_created=None, *, business_day=None,
                 missing_only=False, order_keys=None, reconcile=False, agent_id=...):
     from orders_feishu import export_orders
@@ -1053,7 +1102,7 @@ def sync_feishu(store_id=None, store_ids=None, since_created=None, *, business_d
             resolve_issue("", "飞书同步", "")
         except Exception as err:
             _issue_summary(result, "", "飞书同步", "", err)
-        return result
+        return _sheet_result(result)
 
 
 def reconcile_feishu(store_ids, since_created=None, *, agent_id=...):
@@ -1071,4 +1120,4 @@ def poll_costs(store_ids=None):
             resolve_issue("", "飞书成本回读", "")
         except Exception as err:
             _issue_summary(result, "", "飞书成本回读", "", err)
-        return result
+        return _sheet_result(result)

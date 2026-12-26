@@ -16,10 +16,9 @@ import wb_ops
 
 
 def _tok(seller):
-    header = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
     payload = {"sid": seller, "acc": 1, "t": False, "s": 81662, "exp": 4_000_000_000}
     seg = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
-    return header + "." + seg + ".sig"
+    return "eyJhbGciOiJub25lIn0." + seg + ".sig"
 
 
 class OnlineCatalogTest(unittest.TestCase):
@@ -106,9 +105,9 @@ class OnlineCatalogTest(unittest.TestCase):
                 return {"data": {"uploadID": 88001, "status": 3}}
             if area == "marketplace" and path == "/api/v3/warehouses":
                 return [
-                    {"id": 101, "name": "合肥DPX", "isDeleting": False},
-                    {"id": 102, "name": "香港仓", "isDeleting": False},
-                    {"id": 103, "name": "停用仓", "isDeleting": True},
+                    {"id": 101, "name": "合肥DPX", "deliveryType": 1, "isDeleting": False},
+                    {"id": 102, "name": "香港仓", "deliveryType": 1, "isDeleting": False},
+                    {"id": 103, "name": "停用仓", "deliveryType": 2, "isDeleting": True},
                 ]
             if area == "marketplace" and path.startswith("/api/v3/stocks/"):
                 wid = int(path.rsplit("/", 1)[-1])
@@ -166,6 +165,146 @@ class OnlineCatalogTest(unittest.TestCase):
             rec_res = wb_catalog.batch_recover(self.store, [2001])
             self.assertEqual(1, rec_res["recovered"])
             self.assertNotIn(2001, trashed)
+
+    def test_employee_work_counts_only_verified_stock_and_partial_price_receipts(self):
+        actor={"id":77,"role":"staff","username":"employee","parentId":None}
+        items=[{"chrtId":1,"amount":2},{"chrtId":2,"amount":0},{"chrtId":3,"amount":5}]
+        with shared.actor_context(actor), patch.object(wb_catalog,"warehouses",return_value=[{"id":1,"name":"仓"}]), patch.object(
+            wb_catalog,"_read_wh_stock",return_value={1:1,2:8,3:5}
+        ), patch.object(wb_ops,"wb",return_value={}), patch.object(wb_ops,"_stock",return_value={1:2}):
+            result = wb_catalog.batch_update_stocks(self.store,1,items)
+            self.assertEqual(result["updatedCount"],2)
+        price_meta={"uploadID":443,"status":5,"overAllGoodsNumber":2,"successGoodsNumber":1}
+        with shared.actor_context(actor), patch.object(wb_catalog,"_check_upload_task",return_value=(None,{})), patch.object(
+            wb_ops,"wb",return_value={"data":{"id":443,"alreadyExists":False}}
+        ):
+            wb_catalog._submit_price_payload(self.store,[{"nmID":1},{"nmID":2}],7)
+        with wb_ops._connection() as db:
+            self.assertEqual([tuple(r) for r in db.execute("SELECT kind,qty,user_id FROM catalog_work_units")],[("stock",1,77)])
+        with patch.object(wb_ops,"wb",return_value={"data":price_meta}) as remote:
+            import time
+            wb_catalog._pending_price_work(int(time.time())+100)
+            wb_catalog._pending_price_work(int(time.time())+500)
+            self.assertEqual(remote.call_count,1)
+        wb_catalog._settle_price_work(self.store,443,price_meta)
+        with wb_ops._connection() as db:
+            self.assertEqual([tuple(r) for r in db.execute("SELECT kind,qty,user_id FROM catalog_work_units ORDER BY id")],
+                             [("stock",1,77),("price",1,77)])
+        with shared.actor_context(dict(actor,id=78)), patch.object(wb_catalog,"_check_upload_task",return_value=(3,dict(price_meta,status=3))), patch.object(
+            wb_ops,"wb",return_value={"data":{"id":443,"alreadyExists":True}}
+        ):
+            wb_catalog._submit_price_payload(self.store,[{"nmID":1},{"nmID":2}],0)
+        with wb_ops._connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM catalog_work_price_tasks").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT SUM(qty) FROM catalog_work_units").fetchone()[0],2)
+
+    def test_employee_large_trash_counts_transitions_using_bounded_page_reads(self):
+        from datetime import datetime,timezone
+        import time
+
+        requested=list(range(1,51))
+        actor={"id":77,"role":"staff","username":"employee","parentId":None}
+        deleted=False
+        later=False
+        stamp=datetime.now(timezone.utc).isoformat()
+        def remote(store,area,path,method,body,**kwargs):
+            nonlocal deleted
+            if path.endswith("/delete/trash"):
+                deleted=True
+                return {}
+            self.assertEqual(path,"/content/v2/get/cards/trash")
+            ids = (requested if later else list(range(1,26))) if deleted else [1,2]
+            return {"cards":[{"nmID":i,"trashedAt":stamp} for i in ids],"cursor":{"total":len(ids)}}
+        with shared.actor_context(actor),patch.object(wb_ops,"wb",side_effect=remote) as mock:
+            result=wb_catalog.batch_trash(self.store,requested,False)
+        self.assertEqual((result["confirmed"],mock.call_count),(25,3))
+        with wb_ops._connection() as db:
+            self.assertEqual(db.execute("SELECT SUM(qty) FROM catalog_work_units WHERE kind='trash'").fetchone()[0],23)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM catalog_work_trash_pending").fetchone()[0],25)
+        later=True
+        with patch.object(wb_ops,"wb",side_effect=remote) as mock:
+            wb_catalog._pending_trash_work(int(time.time())+61)
+            wb_catalog._pending_trash_work(int(time.time())+500)
+            self.assertEqual(mock.call_count,1)
+            self.assertTrue(mock.call_args.args[2].endswith("/get/cards/trash"))
+        with wb_ops._connection() as db:
+            self.assertEqual(db.execute("SELECT SUM(qty) FROM catalog_work_units WHERE kind='trash'").fetchone()[0],48)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM catalog_work_trash_pending").fetchone()[0],0)
+
+    def test_trash_audit_unavailable_does_not_block_submission_and_ambiguous_staff_are_skipped(self):
+        from datetime import datetime,timezone
+        import time
+
+        submitted=[]
+        def remote(store,area,path,method,body,**kwargs):
+            if path.endswith("/delete/trash"):
+                submitted.append(body["nmIDs"])
+                return {}
+            raise shared.WBError("稍后重试",429,44)
+        actor={"id":77,"role":"staff","username":"employee","parentId":None}
+        with shared.actor_context(actor),patch.object(wb_ops,"wb",side_effect=remote):
+            result=wb_catalog.batch_trash(self.store,[22,23],False)
+            self.assertEqual((submitted,result["confirmed"]),([[22,23]],0))
+            self.assertEqual(result["pendingWork"],0)
+            self.assertIn("可稍后刷新回收站核对",result["detail"])
+        stamp=int(time.time())
+        operations = set()
+        for uid in (77,78):
+            with shared.actor_context(dict(actor,id=uid)):
+                operations.add(wb_catalog._queue_trash_work(self.store,shared.catalog_staff(self.store),stamp,{31},{31},{},None,False))
+        wb_catalog._settle_trash_work(self.store,{31:{"trashedAt":datetime.fromtimestamp(stamp,timezone.utc).isoformat()}},operations)
+        with wb_ops._connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM catalog_work_units").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM catalog_work_trash_pending").fetchone()[0],0)
+
+    def test_price_receipts_yield_to_active_backoff_and_share_wb_limit(self):
+        import time
+        now=int(time.time())
+        with wb_ops._connection() as db:
+            db.execute("""INSERT INTO catalog_work_price_tasks(store_id,task_id,expected,at,agent_id,user_id,
+                       actor_name,store_name,due) VALUES(?,44,1,?,NULL,1,'员工','测试',?)""",(self.sid,now,now))
+            db.execute("INSERT INTO direct_listing_backoff VALUES(?,'prices',?)",(self.sid,now+25))
+        with patch.object(wb_ops,"wb",side_effect=shared.WBError("WB 限流",429,60)) as remote:
+            wb_catalog._pending_price_work(now)
+            self.assertFalse(remote.called)
+            wb_catalog._pending_price_work(now+26)
+            self.assertEqual(remote.call_count,1)
+        self.assertGreaterEqual(cache.status(self.sid)["retry_at"],now+60)
+        with wb_ops._connection() as db:
+            self.assertGreaterEqual(db.execute("SELECT retry_at FROM direct_listing_backoff WHERE store_id=? AND bucket='prices'",
+                                              (self.sid,)).fetchone()[0],now+60)
+
+    def test_legacy_workload_uses_one_business_record_and_checks_original_price_time(self):
+        import time
+        from datetime import datetime,timezone
+
+        actor={"id":77,"role":"staff","username":"employee","parentId":None}
+        stamp=int(time.time())
+        stock="仓库「华东」已更新并核对 8 个规格库存（跳过无变化 2 个）。"
+        price="已向「测试主店」提交 2 个商品的批量调价（跳过未变更 0 个，任务号 123）。"
+        trash="已将 3 个商品移入回收站（已确认在回收站 2 个；下架前已清零 3 个商品的全仓库存）。"
+        with shared.actor_context(actor):
+            shared.event("批量调整库存",stock,self.sid)
+            shared.event("批量调整库存",stock)
+            shared.event("批量调整库存",stock,self.sid,level="error")
+            shared.event("批量调价",price,self.sid)
+            shared.event("批量调价",price.replace("123","122"),self.sid)
+            shared.event("批量调价",price.replace("123","456"),self.sid)
+            shared.event("批量调价",price.replace("123","456"),self.sid)
+            shared.event("批量下架删除商品",trash,self.sid)
+            shared.event("批量下架删除商品",trash.replace("3 个","20 个"),self.sid)
+        with wb_ops._connection() as db:
+            db.execute("DELETE FROM settings WHERE key IN ('catalog_work_stock_history_v1','catalog_work_receipt_history_v1')")
+        shared.init()
+        shared.init()
+        meta={"uploadID":123,"status":3,"overAllGoodsNumber":2,"successGoodsNumber":2}
+        wb_catalog._settle_price_work(self.store,122,dict(meta,uploadID=122,uploadDate="2020-01-01T00:00:00Z"))
+        with wb_ops._connection() as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT task_id FROM catalog_work_price_tasks")],[123])
+            self.assertCountEqual([tuple(r) for r in db.execute("SELECT kind,qty FROM catalog_work_units")],[("stock",8),("trash",2)])
+        wb_catalog._settle_price_work(self.store,123,dict(meta,uploadDate=datetime.fromtimestamp(stamp,timezone.utc).isoformat()))
+        with wb_ops._connection() as db:
+            self.assertEqual(tuple(db.execute("SELECT kind,qty,user_id FROM catalog_work_units WHERE kind='price'").fetchone()),("price",2,77))
 
     def test_products_permission_and_store_isolation(self):
         staff_no_prod = auth.save_user(
@@ -290,7 +429,8 @@ class OnlineCatalogTest(unittest.TestCase):
             cache.cleanup()
             with wb_ops._connection() as db:
                 self.assertEqual([r[0] for r in db.execute("SELECT nm FROM catalog_cards")], [2])
-                self.assertEqual([r[0] for r in db.execute("SELECT item FROM catalog_readings")], [2,2])
+                self.assertEqual(set(map(tuple,db.execute("SELECT item,kind FROM catalog_readings"))),
+                                 {(2,"price"),(2,"stock:9"),(2,"known-stock:9")})
 
     def test_store_wide_price_preview_and_batch_update(self):
         goods = [

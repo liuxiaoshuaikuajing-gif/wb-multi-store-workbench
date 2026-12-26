@@ -59,32 +59,23 @@
 
   function installInfo(reason = "") {
     const isLocal = ["127.0.0.1", "localhost"].includes(location.hostname);
-    const hasBundledExt = Boolean(ui.settings?.extensionAvailable);
-    const folder = ui.settings?.extensionPath || "";
-    const tip = hasBundledExt
-      ? isLocal
-        ? "<p>在 Chrome 打开 <code>chrome://extensions/</code>，开启「开发者模式」，点击「加载已解压的扩展程序」，选择以下文件夹。</p>" +
-          '<p class="connect-path"><code>' +
-          e(folder) +
-          "</code></p>"
-        : "<p>首次在当前电脑使用云端上架时，请先点击下方「下载插件包 (.zip)」并解压到本机任意文件夹，再在 Chrome 打开 <code>chrome://extensions/</code> 开启「开发者模式」→「加载已解压的扩展程序」选择该文件夹。</p>"
-      : "<p>开源版工作台不包含第三方浏览器上架插件包。每日分步卖家折扣、WB 价格审查与在售商品管理均可直接使用；如需桥接自备上架插件，请在 Chrome 中加载兼容的本地扩展后点击下方「检测插件」。</p>";
-    const actions =
-      (hasBundledExt
-        ? '<a class="btn compact" href="/api/extension/package.zip" download="wb-desk-listing-extension.zip">下载插件包 (.zip)</a>' +
-          (isLocal && folder ? btn("复制文件夹路径", "ls-copy", "", "compact") : "")
-        : "") + btn("检测插件", "ls-probe", "", "primary");
+    const folder = ui.settings?.extensionPath || "项目目录中的 extension 文件夹";
+    const remoteTip = isLocal
+      ? "<p>在 Chrome 打开 <code>chrome://extensions/</code>，开启「开发者模式」，点击「加载已解压的扩展程序」，选择以下文件夹。</p>" +
+        '<p class="connect-path"><code>' +
+        e(folder) +
+        "</code></p>"
+      : "<p>首次在当前电脑使用云端上架时，请先点击下方「下载插件包 (.zip)」并解压到本机任意文件夹（或使用你电脑项目目录中的 <code>extension</code> 文件夹），再在 Chrome 打开 <code>chrome://extensions/</code> 开启「开发者模式」→「加载已解压的扩展程序」选择该文件夹。</p>";
     ui.modal(
       "连接 Chrome 上架插件",
       (reason ? '<p class="error-detail">' + e(reason) + "</p>" : "") +
-        tip +
-        (hasBundledExt
-          ? "<p>已安装的用户请等各店当前批次结束，点击扩展卡片上的「重新加载」，确认版本为 " +
-            extensionVersion +
-            "，刷新工作台后再从目标店铺打开表格上架。</p>"
-          : "") +
+        remoteTip +
+        "<p>已安装的用户请等各店当前批次结束，点击扩展卡片上的「重新加载」，确认版本为 " + extensionVersion +
+        "。刷新工作台，在目标店铺打开表格上架。</p>" +
         '<div class="row-actions">' +
-        actions +
+        '<a class="btn compact" href="/api/extension/package.zip" download="wb-desk-listing-extension.zip">下载插件包 (.zip)</a>' +
+        (isLocal ? btn("复制文件夹路径", "ls-copy", "", "compact") : "") +
+        btn("检测插件", "ls-probe", "", "primary") +
         "</div>",
     );
   }
@@ -172,7 +163,39 @@
     );
   }
 
-  function workPanel(shop) {
+  function queueSummary(status) {
+    if (!status) return "";
+    const c = status.counts;
+    const steps = [["排队及建卡", (c.prepare || 0) + (c.card || 0)], ["上传图片", c.media],
+      ["核验图片", c.read_media], ["核价", c.price], ["待入仓", c.stock],
+      ["库存回读", c.read_stock], ["待复核", status.review]];
+    const labels = {media: "图片上传", prices: "核价", stocks: "库存", cards: "商品卡",
+      warehouse: "仓库", create: "建卡", subject: "类目", barcode: "条码", draft: "建卡回执"};
+    const waiting = Object.entries(status.waits).filter(([, until]) => until > status.serverTime)
+      .map(([key, until]) => `<span data-listing-wait="${until}" data-clock="${Date.now() - status.serverTime * 1000}">${e(labels[key] || key)}等待 <b>${until - status.serverTime}</b> 秒</span>`);
+    return (steps.some(([, n]) => n) || waiting.length)
+      ? '<div class="notice' + (waiting.length ? " warn" : "") + '"><strong>本店上架进度</strong>　' +
+        steps.filter(([, n]) => n).map(([label, n]) => label + " " + n).join(" · ") +
+        (waiting.length ? "<div>WB 接口受限，" + waiting.join(" · ") + "。到期后按队列继续，请勿重复导入。</div>" : "") +
+        '<div class="meta">商品卡出现后，工作台会核验图片和各规格售价，再写入所选 FBS 仓。库存回读一致后才显示「上架完成」。</div></div>' : "";
+  }
+
+  let nextQueuePoll = 0;
+  window.setInterval(async () => {
+    const node = document.getElementById("listingProgress");
+    if (!node || document.hidden || !ui.sid || node.dataset.shop !== ui.sid || location.hash !== "#listings") return;
+    for (const line of node.querySelectorAll("[data-listing-wait]")) {
+      line.querySelector("b").textContent = Math.max(0, Math.ceil(Number(line.dataset.listingWait) - (Date.now() - Number(line.dataset.clock)) / 1000));
+    }
+    if (Date.now() < nextQueuePoll) return;
+    nextQueuePoll = Date.now() + 15000;
+    try {
+      const data = await ui.api("listing/status");
+      if (node.isConnected && node.dataset.shop === ui.sid) node.innerHTML = queueSummary(data);
+    } catch { /* Keep the last known status until the next poll. */ }
+  }, 1000);
+
+  function workPanel(shop, status) {
     if (!shop)
       return ui.panel(
         "Excel 上架",
@@ -190,8 +213,9 @@
     return ui.panel(
       "Excel 上架",
       '<div class="panel-body"><p>' +
-        e(info) +
-        '</p><div class="row-actions">' +
+      e(info) +
+        '</p><div id="listingProgress" data-shop="' + e(shop.id) + '" role="status">' + queueSummary(status) +
+        '</div><div class="row-actions">' +
         (canList
           ? btn("Ozon 选品上架至 WB", "ls-launch", "box", "", attr("source", "ozon")) +
             btn("WB 采集上架至 WB", "ls-launch", "box", "primary", attr("source", "wb"))
@@ -301,7 +325,7 @@
       : "";
     return ui.panel(
       "每日分步卖家折扣",
-      '<form class="panel-body form" data-submit="ls-rule-save"><p>最终卖家折扣为 49%。现行折扣低于 25% 的商品先调至 25%，核实生效后从次日批次再调至 49%。修改前缀或调整当日执行时间后，当日未处理的匹配商品会自动重跑，已处理商品不会重复调价。</p><div class="row-actions">' +
+      '<form class="panel-body form" data-submit="ls-rule-save"><p>每日按货号前缀核对 WB 后台的卖家折扣。高于 49% 的商品会调回 49%（例如 60% → 49%），等于 49% 的商品直接跳过。低于 25% 的先调至 25%，核实生效后从次日批次再调至 49%。修改前缀或调整当日执行时间后，当日未处理的匹配商品会自动重跑。</p><div class="row-actions">' +
         btn("全选新店", "ls-rule-new", "", "compact") +
         btn("全选老店", "ls-rule-old", "", "compact") +
         btn("全选全部", "ls-rule-all", "", "compact") +
@@ -780,17 +804,19 @@
   ui.pages.listings = async () => {
     const scope = String(ui.sid || "");
     const shop = scope ? ui.store() : null;
-    const [discounts, shops, reviews] = await Promise.all([
+    const [discounts, shops, reviews, status] = await Promise.all([
       discountHistory.load(),
       ui.api("discount/rules"),
       ui.api("discount/reviews"),
+      shop ? ui.api("listing/status") : null,
     ]);
+    nextQueuePoll = Date.now() + 15000;
     ruleShops = shops;
     displayedReviews = JSON.stringify(reviews);
     return (
       ui.heading("商品上架", shop ? "当前店铺 · " + shop.name : "多店铺商品上架与每日卖家折扣。") +
       '<div class="stack-panels">' +
-      workPanel(shop) +
+      workPanel(shop, status) +
       '<div id="wb-price-reviews">' +
       reviewPanel(reviews) +
       "</div>" +
@@ -811,7 +837,7 @@
     try {
       const ready = await waitFor("WB_DESK_READY", { type: "WB_DESK_PING" }, 1500);
       if (ready.version !== extensionVersion) {
-        installInfo("已连接插件。请加载兼容版本 " + extensionVersion + "。");
+        installInfo("已连接插件。请按下方步骤重新加载或下载最新版本 " + extensionVersion + "。");
         return;
       }
       ui.close();
@@ -858,7 +884,7 @@
     try {
       const ready = await waitFor("WB_DESK_READY", { type: "WB_DESK_PING" }, 1500);
       if (ready.version !== extensionVersion) {
-        installInfo("此上架方式需要插件 " + extensionVersion + "。请加载相应版本后刷新工作台。");
+        installInfo("此上架方式需要插件 " + extensionVersion + "。请下载新版并解压，加载新版文件夹后刷新工作台。");
         return;
       }
       if (String(ui.sid) !== sid) return;

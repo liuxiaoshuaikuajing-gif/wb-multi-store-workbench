@@ -818,10 +818,15 @@ def _send_batch(s, day, clock, lease):
             "UPDATE discount_rules SET lease_until=? WHERE store_id=? AND lease=?", (now + 180, sid, lease)
         )
         values = json.loads(rule_row["prefixes"])
+        manual = {r[0] for r in c.execute("""SELECT nm FROM catalog_queue WHERE store_id=? AND kind='price'
+            AND version=? AND state IN ('waiting','dispatch','checking')""",(sid,s.get("connection_version",1)))} if c.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='catalog_queue'").fetchone() else set()
         for row in batch:
             nm, vendor = row["nm"], row["vendor"]
             price = current.get(nm)
-            if not _matches(vendor, values):
+            if nm in manual:
+                state,note = "已跳过","已有人工调价待同步，本轮不覆盖"
+            elif not _matches(vendor, values):
                 state, note = "已跳过", "当前规则不再匹配该货号"
             else:
                 state, note, target = _plan_step(price, vendor, nm in pending)
