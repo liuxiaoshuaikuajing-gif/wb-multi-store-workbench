@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>WB智能上架助手</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="hd">
+    <div class="hd-title">WB智能上架助手 <span class="ver">v1.6.1</span></div>
+    <div id="loginStatus" class="login-status checking">正在连接工作台…</div>
+  </header>
+
+  <section class="sec" aria-label="工作台店铺">
+    <div class="sec-title" id="deskShopName">工作台店铺</div>
+    <p id="deskStatus" role="status">正在核对上架授权…</p>
+    <details><summary>使用说明</summary>
+      <ol><li>从工作台选择目标店铺和表格来源，导入 Excel。</li>
+        <li>筛选商品，核对标题（最多 60 字符）、图片和二级类目。</li>
+        <li>选择该店的 FBS 仓库，填写各规格库存，核对人民币基础售价和卢布换算汇率。</li>
+        <li>点击「开始上架」。工作台会自动向 WB 建卡并处理媒体和库存。请在「插件上架记录」查看每个货号的进度。</li></ol>
+    </details>
+  </section>
+  <!-- ① 导入表格 -->
+  <section class="sec">
+    <div class="sec-title"><span class="step">1</span>导入选品表格</div>
+    <div class="import-row">
+      <input type="file" id="fileInput" accept=".xlsx,.xls" hidden>
+      <button id="btnImport" class="btn btn-primary" disabled>选择 Excel 表格</button>
+      <span id="fileInfo" class="file-info"></span>
+    </div>
+    <div class="hint" id="sourceHint">支持上品帮 WB 采集表和 Ozon / MPSTATS 选品表。表格在本机解析。</div>
+  </section>
+
+  <!-- ② 过滤设置 -->
+  <section class="sec" id="filterSec" hidden>
+    <div class="sec-title"><span class="step">2</span>商品筛选</div>
+    <div id="wbScope" hidden><label><input type="checkbox" id="allWbSkus"> 包含同款其他 SKU（每个 WB 商品编号单独上架）</label></div>
+    <div class="filter-main" id="returnFilter">
+      <label class="fl-label">退货取消率阈值</label>
+      <input type="range" id="returnRateSlider" min="0" max="30" step="0.5" value="10">
+      <span id="returnRateVal" class="fl-val">10%</span>
+    </div>
+    <div class="filter-extra">
+      <label id="dealFilter"><input type="checkbox" id="chkDealRate"> 成交率 ≥ <input type="number" id="dealRateVal" class="mini-input" value="80" min="0" max="100"> %</label>
+      <label><input type="checkbox" id="chkRating"> 评分 ≥ <input type="number" id="ratingVal" class="mini-input" value="4.5" min="0" max="5" step="0.1"></label>
+      <label><input type="checkbox" id="chkSales"> 月销量 ≥ <input type="number" id="salesVal" class="mini-input" value="50" min="0"></label>
+    </div>
+    <div class="filter-stat" id="filterStat"></div>
+  </section>
+
+  <!-- ③ 商品预览 -->
+  <section class="sec" id="previewSec" hidden>
+    <div class="sec-title"><span class="step">3</span>商品预览（标题优化 + 类目匹配）</div>
+    <div class="table-wrap">
+      <table class="ptable" id="previewTable">
+        <thead>
+          <tr>
+            <th style="width:26px"><input type="checkbox" id="chkAll" checked title="全选"></th>
+            <th>标题（优化后 ≤60 字符）</th>
+            <th style="width:64px">字符</th>
+            <th style="width:74px">类目</th>
+            <th style="width:52px">退货率</th>
+            <th>WB 基础售价（¥）</th>
+            <th style="width:40px">状态</th>
+            <th style="width:48px">图片</th>
+          </tr>
+        </thead>
+        <tbody id="previewBody"></tbody>
+      </table>
+    </div>
+    <div class="cat-auto-bar">
+      <label class="cat-auto-chk">
+        <input type="checkbox" id="chkAiFallback">
+        用 WB 同类商品重新匹配低置信类目
+      </label>
+      <button class="btn-mini" id="btnAiFix" title="按俄文标题查找 WB 同类商品的类目">立即同类商品重匹配</button>
+    </div>
+    <div class="hint">WB 采集商品优先使用源商品卡类目。双击标题可编辑，点击类目可调整。</div>
+  </section>
+
+  <!-- ④ 上架配置 -->
+  <section class="sec" id="configSec" hidden>
+    <div class="sec-title"><span class="step">4</span>上架配置</div>
+    <div class="cfg-grid">
+      <label>WB 店铺
+        <select id="shopSelect"><option value="">加载中…</option></select>
+      </label>
+      <label>上架配置
+        <select id="configSelect" title="选择后应用本机保存的店铺配置"><option value="">手动设置</option></select>
+      </label>
+      <label>仓库（随店铺联动）
+        <select id="warehouseId" title="仓库来自当前店铺的 WB Marketplace API"><option value="">选择店铺后自动带出</option></select>
+      </label>
+      <label>库存数量
+        <input type="number" id="stockInput" value="10" min="1">
+      </label>
+      <label>价格调整
+        <select id="priceMode">
+          <option value="rate" selected>表格卢布售价 × 倍率（%）÷ 汇率 → ¥</option>
+          <option value="add">表格卢布售价 + 加价（₽）÷ 汇率 → ¥</option>
+          <option value="fixed">统一固定售价（¥ 直接填人民币）</option>
+        </select>
+      </label>
+      <label>调整数值
+        <input type="number" id="priceValue" value="100" step="1" title="倍率模式填百分比(100=原价)；加价模式填卢布数(可负数)；固定模式直接填人民币售价">
+      </label>
+      <label>汇率（1¥ = ?₽）
+        <input type="number" id="exchangeRate" placeholder="自动获取或手动填写" min="0.000001" step="any" aria-describedby="exchangeRateHint">
+      </label>
+      <label>货号前缀
+        <input type="text" id="offerPrefix" value="SPB" maxlength="10">
+      </label>
+    </div>
+    <div class="import-row"><span id="exchangeRateHint" class="hint" role="status">可手动输入每人民币对应的卢布数。</span><button id="refreshRate" class="btn-mini" hidden>使用最新汇率</button></div>
+    <details><summary>包装和参考价设置</summary>
+      <div class="hint">以下尺寸用于表格中缺少对应包装尺寸的商品。参考价仅用于预览和 JSON 导出。</div>
+      <div class="cfg-grid">
+        <label>默认长（厘米）<input id="defaultLength" type="number" min="0.1" step="0.1" value="10"></label>
+        <label>默认宽（厘米）<input id="defaultWidth" type="number" min="0.1" step="0.1" value="10"></label>
+        <label>默认高（厘米）<input id="defaultHeight" type="number" min="0.1" step="0.1" value="10"></label>
+        <label>参考价倍率（%）<input id="referencePercent" type="number" min="101" max="250" placeholder="按表格原价计算"></label>
+      </div>
+    </details>
+    <div class="import-row"><input type="text" id="presetName" maxlength="50" placeholder="本机配置名称" aria-label="本机配置名称"><button id="savePreset" class="btn">保存本店配置</button></div>
+    <div class="price-preview" id="pricePreview"></div>
+    <div class="dup-bar">
+      <label class="cat-auto-chk">
+        <input type="checkbox" id="chkSkipDup" disabled checked>
+        按所选店铺和完整货号查重
+      </label>
+    </div>
+    <div class="action-row">
+      <button id="btnUp" class="btn btn-primary btn-big" disabled>开始上架</button>
+      <button id="btnExport" class="btn">导出上架 JSON</button>
+      <button id="btnReset" class="btn btn-plain">重置</button>
+    </div>
+  </section>
+
+  <!-- 日志 -->
+  <section class="sec" id="logSec" hidden>
+    <div class="sec-title"><span class="step">5</span>执行日志</div>
+    <div id="logArea" class="log-area"></div>
+    <div id="progressWrap" class="progress-wrap" hidden>
+      <div id="progressBar" class="progress-bar"></div>
+    </div>
+  </section>
+
+  <footer class="ft">商品卡、媒体和库存的处理进度可在工作台查看。卖家折扣按工作台的折扣计划执行。</footer>
+
+  <script src="../lib/pako.min.js"></script>
+  <script src="../lib/xlsx.full.min.js"></script>
+  <script src="../lib/table-parser.js"></script>
+  <script src="../lib/wb-workbook.js"></script>
+  <script src="../lib/filter-engine.js"></script>
+  <script src="../lib/title-optimizer.js"></script>
+  <script src="../lib/wb-tree.js"></script>
+  <script src="../lib/auto-category.js"></script>
+  <script src="../lib/category-map.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

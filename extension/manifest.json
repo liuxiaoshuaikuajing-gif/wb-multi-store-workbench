@@ -1,0 +1,53 @@
+{
+  "manifest_version": 3,
+  "name": "WB 多店铺工作台 · 智能上架助手",
+  "version": "1.6.1",
+  "description": "从 Ozon 选品表或 WB 采集表导入商品，预览款式、类目和价格，由工作台直连所选店铺的 Wildberries 卖家 API 上架。",
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "http://203.0.113.10/*",
+    "https://203.0.113.10/*",
+    "http://wb.example.com/*",
+    "https://wb.example.com/*",
+    "http://www.wb.example.com/*",
+    "https://www.wb.example.com/*",
+    "https://www.wildberries.ru/*",
+    "https://card.wb.ru/*",
+    "https://search.wb.ru/*"
+  ],
+  "content_scripts": [{
+    "matches": [
+      "http://127.0.0.1/*",
+      "http://localhost/*",
+      "http://203.0.113.10/*",
+      "https://203.0.113.10/*",
+      "http://wb.example.com/*",
+      "https://wb.example.com/*",
+      "http://www.wb.example.com/*",
+      "https://www.wb.example.com/*"
+    ],
+    "js": ["workbench/origins.js", "workbench/launcher.js"],
+    "run_at": "document_start"
+  }],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "WB智能上架助手",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
